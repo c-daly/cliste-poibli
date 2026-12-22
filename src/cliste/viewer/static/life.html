@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cliste: life</title>
+<style>
+  :root { --bg: #fafaf7; --fg: #1d1d1b; --muted: #6b6b66; --panel: #ffffff; --line: #d9d9d2; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141413; --fg: #ecebe6; --muted: #9a9a93; --panel: #1f1f1d; --line: #3a3a36; }
+  }
+  body { margin: 0; padding: 12px 16px; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  nav a { margin-right: 12px; color: inherit; }
+  h2 { font-size: 15px; margin: 20px 0 8px; }
+  .muted { color: var(--muted); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--panel); }
+  .stat b { display: block; font-size: 18px; }
+  img, .blank { width: 48px; height: 48px; image-rendering: pixelated; display: block; }
+  .blank { background: var(--line); opacity: .35; }
+  .film-wrap { overflow-x: auto; }
+  table.film td, table.film th { padding: 2px 3px; font-size: 12px; text-align: center; }
+  table.film th.u { text-align: right; font-family: ui-monospace, monospace; cursor: pointer; }
+  .ev { font: 12px ui-monospace, monospace; margin: 3px 0; }
+  .tile { display: inline-block; margin: 2px; text-align: center; font: 11px ui-monospace, monospace; cursor: pointer; }
+  input[type=range] { width: 100%; }
+</style>
+</head>
+<body>
+<nav><strong>cliste</strong> <a href="/">Graph</a> <a href="/life">Life</a></nav>
+<p class="muted">Cliste's structure over time, recorded by the observer after each sleep. A
+picture is a unit's belief, decoded from Cliste's appearances: for each patch, the appearance the
+unit brings to mind more than the average scene does. Groupings are the observer's analysis, not
+structure Cliste holds.</p>
+<div id="status" class="muted"></div>
+<h2>Filmstrip</h2>
+<div><label>Add a unit <input id="add" placeholder="spelling"></label>
+  <span class="muted">To picture a unit at future sleeps, add it to observer/watch.txt in Cliste's home.</span></div>
+<div id="film" class="film-wrap"></div>
+<h2>Step through</h2>
+<input id="t" type="range" min="0" max="0" value="0">
+<div id="when" class="muted"></div>
+<div id="stats" class="row"></div>
+<h2>What changed in this step</h2>
+<div id="diff"></div>
+<h2>Most distinctive units now</h2>
+<div id="tiles"></div>
+<h2>Groupings now</h2>
+<div id="groups"></div>
+<h2>Concepts</h2>
+<div class="muted">Words in observer/watch.txt: first-hand and second-hand evidence, z, and what replay gave them at each sleep (seen: from moments with sight; read: from reading).</div>
+<div id="concepts" class="film-wrap"></div>
+<h2>This sleep's replay</h2>
+<div id="replay" class="ev"></div>
+<h2>Unit</h2>
+<div id="unit" class="muted">Click a unit to follow it through Cliste's life.</div>
+<script type="module" src="/static/life.js"></script>
+</body>
+</html>

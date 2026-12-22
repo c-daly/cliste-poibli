@@ -1,0 +1,70 @@
+# Deny by default. Traverse directories for the explicit source allowlist.
+*
+!*/
+
+!/README.md
+!/LICENSE
+!/LICENSE.txt
+!/NOTICE
+!/pyproject.toml
+!/poetry.lock
+
+# Public documentation only.
+!/docs/README.md
+!/docs/installation.md
+!/docs/architecture.md
+!/docs/memory.md
+!/docs/codecs.md
+!/docs/cli.md
+
+# Runtime, component library builder, and public tests.
+!/src/cliste/**/*.py
+!/src/cliste/**/*.pyi
+!/src/cliste/**/py.typed
+!/src/cliste/viewer/**/*.html
+!/src/cliste/viewer/**/*.css
+!/src/cliste/viewer/**/*.js
+!/libraries/build.py
+!/tests/**/*.py
+!/tests/viewer/**/*.js
+!/tests/viewer/**/*.mjs
+!/tests/viewer/**/*.cjs
+
+# Exclude local research, tooling, runs and generated artifacts.
+/experiments/
+/spikes/
+/scripts/
+/minimal/
+**/runs/
+**/captures/
+**/snapshots/
+**/checkpoints/
+**/dist/
+**/build/
+**/__pycache__/
+**/*.egg-info/
+**/node_modules/
+
+# No agent, MCP or editor configuration, including dot-folders.
+.*
+AGENTS.md
+agents.md
+CLAUDE.md
+claude.md
+GEMINI.md
+gemini.md
+CODEX.md
+codex.md
+MCP.md
+mcp.md
+mcp.json
+mcp_config.json
+mcp-config.json
+**/agents/
+**/mcps/
+**/mcp/
+**/agent-config/
+
+# Only these two root Git metadata files are allowed among hidden files.
+!/.gitignore
+!/.gitattributes

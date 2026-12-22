@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Cliste · Teaching workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/teaching.css">
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to workspace</a>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">c</span><strong>cliste</strong><span class="divider">/</span><span>teaching workspace</span></div>
+    <span class="local-label">Local research workspace</span>
+  </header>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Learners and saved states">
+      <div class="section-heading"><h2>Learners</h2><button id="refresh" class="text-button" type="button">Refresh</button></div>
+      <p class="muted small">Independent memories. Explore a teaching history, then fork or replay it.</p>
+      <div id="learners" class="learner-list"></div>
+      <details id="create-details" open>
+        <summary>Create a learner</summary>
+        <form id="create-form" class="stack compact">
+          <label for="learner-name">Name</label><input id="learner-name" required maxlength="80" placeholder="First learner" autocomplete="off">
+          <label for="learner-variant">Teaching rule</label>
+          <select id="learner-variant"><option value="selective">Selective activation</option><option value="broad">Broad activation</option></select>
+          <p class="muted small">Broad spreads an example’s influence further. Selective concentrates it on closer visual cues. Both use the same visual codec.</p>
+          <button class="secondary" type="submit">Create learner</button>
+        </form>
+      </details>
+      <details id="learner-tools" hidden>
+        <summary>Save and branch</summary>
+        <div class="stack">
+        <form id="checkpoint-form" class="stack compact"><label for="checkpoint-name">Checkpoint name</label><input id="checkpoint-name" maxlength="80" required placeholder="Before this lesson"><button class="secondary" type="submit">Save checkpoint</button></form>
+        <form id="fork-form" class="stack compact"><label for="fork-name">New learner name</label><input id="fork-name" maxlength="80" required placeholder="Try a different approach"><label for="fork-state">Start from</label><select id="fork-state"><option value="">Current state</option></select><button class="secondary" type="submit">Fork learner</button></form>
+        <details><summary>Replay teaching</summary><form id="replay-form" class="stack compact"><p class="muted small">Repeat this learner’s recorded observations and lessons in a new learner. Your current learner stays intact.</p><label for="replay-name">New learner name</label><input id="replay-name" maxlength="80" required placeholder="Replay with selective learning"><label for="replay-variant">Teaching rule</label><select id="replay-variant"><option value="selective">Selective activation</option><option value="broad">Broad activation</option></select><button class="secondary" type="submit">Replay into new learner</button></form></details>
+        </div>
+      </details>
+      <details class="model-details"><summary>Representation and storage</summary><div id="model-info" class="muted small"></div><p id="storage-info" class="small"></p></details>
+    </aside>
+    <main id="workspace">
+      <section class="workspace-heading">
+        <div><p class="eyebrow">Teach through experience</p><h1 id="active-name">A place to begin an exchange</h1><p id="active-description" class="muted">Create a learner, offer an image, and explore what it brings to mind.</p></div>
+        <div id="active-stats" class="stats" aria-label="Learner state"></div>
+      </section>
+      <div id="status" class="status" role="status" aria-live="polite">Connecting to the workspace…</div>
+      <div id="error" class="error" role="alert" hidden></div>
+      <section class="panel composer-panel" aria-labelledby="input-heading">
+        <div class="section-heading"><h2 id="input-heading">Offer something to look at</h2><label class="button secondary upload-label" for="image-upload">Upload images<input id="image-upload" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" multiple></label></div>
+        <p class="muted small upload-note">Still images only; animated files are rejected. Transparent areas are shown on white, matching the pixels Cliste receives.</p>
+        <details id="media-import"><summary>Import images or video from a link</summary>
+          <form id="import-form" class="stack import-form">
+            <p class="muted small">Paste a direct image, image ZIP, video download, or YouTube link. Imports become image cards; choose when to add them to a learner’s memories. Dataset landing pages are not downloads: use their image or ZIP download link.</p>
+            <p class="muted small">Downloads are limited to 256 MiB. Video files are downloaded before sampling; choosing a short interval does not reduce the download. YouTube uses an available rendition up to 1920 × 1080, or 1080 × 1920 for portrait video. Frames are not resized; each card keeps its dimensions within the workspace’s 4-megapixel limit.</p>
+            <label for="import-url">Source link</label><input id="import-url" type="url" required placeholder="https://…" autocomplete="off">
+            <div class="form-row import-options"><div><label for="import-kind">Source type</label><select id="import-kind"><option value="auto">Detect from link</option><option value="image">Image</option><option value="archive">Image ZIP</option><option value="video">Video file</option><option value="youtube">YouTube video</option></select></div><div><label for="import-max">Maximum cards</label><input id="import-max" type="number" min="1" max="128" step="1" value="24" required></div></div>
+            <fieldset class="import-video"><legend>Video sampling</legend><p class="muted small">Save still frames from this interval in source order. Sound is not imported.</p><div class="import-times"><div><label for="import-start">Start (seconds)</label><input id="import-start" type="number" min="0" step="any" value="0" required></div><div><label for="import-end">End (seconds)</label><input id="import-end" type="number" min="0" step="any" value="10" required></div><div><label for="import-every">Frame every (seconds)</label><input id="import-every" type="number" min="0.01" step="any" value="1" required></div></div></fieldset>
+            <p id="import-capabilities" class="muted small">Checking available import tools…</p>
+            <button id="start-import" class="secondary" type="submit">Import as image cards</button>
+          </form>
+          <p id="import-notice" class="muted small" role="status" aria-live="polite"></p>
+          <div id="import-jobs" class="import-jobs" aria-label="Recent imports"><p class="muted small">Loading saved imports…</p></div>
+        </details>
+        <details id="digital-input"><summary>Read digital text directly</summary>
+          <p class="muted small">Check how typed text survives vector encoding. This leaves the current learner and image cards unchanged.</p>
+          <div class="stack">
+            <label for="digital-text">Unicode text</label>
+            <textarea id="digital-text" rows="3" maxlength="4096" placeholder="Cat, cat!  猫"></textarea>
+            <button id="digital-read" class="secondary" type="button">Encode and read back</button>
+            <output id="digital-report" class="muted small" aria-live="polite"></output>
+            <pre id="digital-output"></pre>
+          </div>
+        </details>
+        <details id="intact-panel"><summary>Teach and recall text together</summary>
+          <p class="muted small">Each lesson lives only in this tab until reload. Up to 16 experiences are replayed separately from saved learners.</p>
+          <p class="muted small">Teach “rain” and “garden” on separate lines, then “rain” and “street” together. Recall “rain” alone or add a second line for context. Each line is one state.</p>
+          <div class="stack">
+            <label for="intact-parts">One to four lines · up to 31 UTF-8 bytes each</label>
+            <textarea id="intact-parts" rows="3" maxlength="128" placeholder="rain&#10;garden"></textarea>
+            <div class="actions">
+              <button id="intact-teach" class="secondary" type="button">Teach together</button>
+              <button id="intact-recall" class="primary" type="button">Recall</button>
+              <button id="intact-clear" class="text-button" type="button">Clear lesson</button>
+            </div>
+            <output id="intact-report" class="muted small" aria-live="polite"></output>
+            <ul id="intact-results" aria-label="Recalled experiences"></ul>
+          </div>
+        </details>
+        <details id="text-composer"><summary>Add writing to a blank card or an image</summary>
+          <div class="composer-grid">
+            <div class="stack"><label for="text-background">Background</label><select id="text-background"><option value="blank">Blank card</option><option value="image">Selected image A</option></select><p id="text-source-info" class="muted small" hidden></p><label for="card-text">Text to render</label><textarea id="card-text" rows="5" maxlength="4096" placeholder="Write a word, a description, or a question…"></textarea>
+              <label class="check-label"><input id="text-single-line" type="checkbox">Single line for the experimental reader</label>
+              <div class="form-row"><div><label for="text-font">Typeface</label><select id="text-font"><option value="sans">Sans serif</option><option value="serif">Serif</option><option value="mono">Monospace</option></select></div><div><label for="text-size">Size</label><input id="text-size" type="number" min="16" max="64" value="32" step="1"></div></div>
+              <div class="overlay-options" id="text-placement" hidden><div><label for="text-x">Left (pixels)</label><input id="text-x" type="number" min="0" step="1" value="16"></div><div><label for="text-y">Top (pixels)</label><input id="text-y" type="number" min="0" step="1" value="16"></div></div>
+              <label for="text-color">Text color</label><input id="text-color" type="color" value="#172126">
+              <label for="text-label">Card label <span class="muted">(for you)</span></label><input id="text-label" maxlength="120" placeholder="Written card">
+              <p class="muted small">Cliste receives these pixels. The original string stays in your session annotation and never supplies the reader’s answer. Reading recognizes writing; it does not interpret written instructions.</p>
+              <button id="send-text" class="primary" type="button" disabled>Send as image</button>
+            </div>
+            <figure class="text-preview"><figcaption>Exact image preview</figcaption><div class="canvas-wrap"><canvas id="text-preview" width="720" height="160" aria-label="Preview of the image Cliste will receive"></canvas></div><p id="text-preview-info" class="muted small">Your writing will appear here.</p></figure>
+          </div>
+        </details>
+        <div class="section-heading card-heading"><h3>Image cards</h3><p class="muted small">Choose A for the query and B for comparison or teaching.</p></div>
+        <div id="card-tray" class="card-tray"><p class="empty">Uploaded images and written cards will appear here.</p></div>
+      </section>
+      <section class="panel interaction-panel" aria-labelledby="interaction-heading">
+        <div class="section-heading"><h2 id="interaction-heading">Continue the exchange</h2><button id="swap-cards" class="text-button" type="button" disabled>Swap A and B</button></div>
+        <div class="selection-row"><div id="selection-a" class="selected-card"></div><div class="selection-arrow" aria-hidden="true">→</div><div id="selection-b" class="selected-card"></div></div>
+        <div class="actions"><button id="remember" class="secondary" type="button" disabled>Remember A</button><button id="associate" class="primary" type="button" disabled>Associate A</button><button id="read" class="secondary" type="button" disabled>Read A · experimental</button><button id="compare" class="secondary" type="button" disabled>Compare A and B</button><span class="action-divider"></span><button id="teach" class="secondary" type="button" disabled>Teach A → B</button><label class="check-label"><input id="both-directions" type="checkbox">Both directions</label></div>
+        <p id="reader-status" class="muted small reader-status">Experimental reader not loaded.</p>
+        <p class="muted small">Queries do not automatically become memories. Teaching retains both cards and a provisional connection; you can revoke the lesson later.</p>
+        <details id="lidar-panel">
+          <summary>Camera and LiDAR · experimental</summary>
+          <p class="muted small">Choose a planar scan from the same moment as image A to teach a pair. This learner uses the fixed range encoder. After pairing, either familiar input can recall the other.</p>
+          <label>Scan JSON <input type="file" id="lidar-file" accept=".json,application/json"></label>
+          <div class="actions"><button id="lidar-pair" type="button" disabled>Pair scan with A</button>
+            <button id="lidar-query" type="button" disabled>Recall image from scan</button>
+            <button id="lidar-read" type="button" disabled>Recall scan from A</button></div>
+        </details>
+        <details id="recurrence-panel">
+          <summary>Acquire recurring visual structure · experimental</summary>
+          <p class="muted small">Collect small visual pieces and their spatial arrangements as new images are remembered. This tests whether repeated structure helps bring an earlier image to mind. It does not identify letters, words, objects, or meaning.</p>
+          <p class="muted small">Enable this separately for each learner. Earlier memories keep ordinary association but have no recorded occurrences; enabling does not reconstruct their missing history. Remembering an existing card again does not add a second encounter. Fork a learner to explore independently.</p>
+          <p id="recurrence-status" class="small" role="status">Select a learner to inspect acquisition.</p>
+          <p id="recurrence-storage" class="muted small"></p>
+          <div class="actions"><button id="recurrence-enable" class="secondary" type="button" disabled>Enable for future memories</button><button id="recurrence-query" class="primary" type="button" disabled>Compare ways to recall A</button><button id="recurrence-alignment" class="secondary" type="button" disabled>Search alignments for A · slow</button></div>
+          <label for="recurrence-support">Minimum acquisition support</label><select id="recurrence-support"><option value="2">Seen in at least two acquired encounters</option><option value="1">Include pieces seen in one acquired encounter</option></select>
+          <p class="muted small">The comparison shows ordinary visual association, acquired pieces, and acquired arrangements separately. Boxes mark contributing occurrences on a decoded memory. Those images are whole remembered episodes; arrangements do not have their own image decoder.</p>
+          <p class="muted small">Slow search tries 64 sampling alignments to match acquired pieces after small image movements. It can take a minute or longer. Its alternative appears alongside ordinary recall; it can also favor the wrong arrangement of familiar pieces. These visual comparisons exclude taught A → B connections; use Associate A to include your lessons.</p>
+          <p id="recurrence-progress" class="muted small" role="status" aria-live="polite"></p>
+        </details>
+        <details id="grounding-panel">
+          <summary>Teach a visual distinction · experimental</summary>
+          <p class="reading-warning">Connect a visually read word with regions you select. Check the reading before teaching, since an incorrect reading associates the wrong word form. Reliability depends on the available examples and reader.</p>
+          <p class="muted small">Choose a single written word as A and an image as B. Read A, then click the parts of B that illustrate the distinction. Teach examples and contrasting nonexamples; query an unfamiliar image to inspect transfer. These lessons are separate from whole-image associations.</p>
+          <p class="muted small">Teaching supplies a word form and selected regions. Recurring visual structure is acquired from image observations. Speech and phrase understanding are outside this interface.</p>
+          <p id="grounding-reading" class="small">Read A before teaching a distinction.</p>
+          <label class="check-label"><input id="grounding-confirm" type="checkbox">I checked the displayed reading against A</label>
+          <button id="grounding-regions" class="secondary" type="button" disabled>Choose regions in B</button>
+          <div id="grounding-selection" class="grounding-selection"><p class="muted small">Regions will appear here. Selecting a region supplies attention; Cliste has not learned where you intended to point.</p></div>
+          <p id="grounding-selected" class="muted small">No regions selected.</p>
+          <div class="actions"><button id="grounding-positive" class="secondary" type="button" disabled>Teach selected as examples</button><button id="grounding-negative" class="secondary" type="button" disabled>Teach selected as nonexamples</button><button id="grounding-query" class="primary" type="button" disabled>Find the distinction in B</button></div>
+        </details>
+      </section>
+      <section class="panel results-panel" aria-labelledby="results-heading"><div class="section-heading"><h2 id="results-heading">Response</h2><span id="result-timing" class="muted small"></span></div><div id="results"><p class="empty">Choose an image card and ask for an association, or compare a pair.</p></div></section>
+      <section class="panel history-panel" aria-labelledby="history-heading"><div class="section-heading"><h2 id="history-heading">Teaching history</h2><span class="muted small">Saved with this learner</span></div><div id="lessons"></div><details><summary>Session events</summary><ol id="events" class="event-list"></ol></details></section>
+    </main>
+  </div>
+  <script type="module" src="/static/teaching.js"></script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+[project]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+name = "cliste"
+version = "0.2.0"
+description = "Research toward a flexible cognitive substrate using vector symbolic representations."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch==2.8.0",
+  "numpy>=2.2,<3",
+  "av>=15.1,<16",
+  "pillow>=11.3,<12",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "networkx>=3.4,<4",
+]
+
+[project.scripts]
+cliste = "cliste.cli:main"
+
+[project.optional-dependencies]
+media = ["yt-dlp[default] (>=2026.8.19,<2027.0.0)"]
+
+[tool.poetry]
+packages = [{ include = "cliste", from = "src" }]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+httpx = "^0.28"
+ruff = "^0.8"
+black = "^24.10"
+mypy = "^1.13"
+matplotlib = "3.10.7"
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore:Using .httpx. with .starlette.testclient. is deprecated"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.black]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
