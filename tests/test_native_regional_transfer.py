@@ -6,11 +6,13 @@ import json
 import pytest
 import torch
 
-from cliste.native import cli, persistence
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.regional_transfer import (
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from native_fixtures import replace_visual_record
+from cliste.life.visual.regional_transfer import (
     apply_regional_differences,
     install_regional_transfer,
     propose_regional_transfer,
@@ -93,12 +95,12 @@ def test_invalid_geometry_has_no_partial_proposal(mind, tmp_path, box, destinati
 
 def test_proposal_matches_independent_current_probes_and_bound_sums(mind, tmp_path):
     tool = readout_for(mind, tmp_path)
-    mind.blend_working(1, 0.2)
+    mind.perception.blend_working(1, 0.2)
     before = content_digest(mind.state())
-    proposal = mind.propose_regional_transfer(1, (8, 8, 16, 16), (40, 40), readout=tool)
+    proposal = mind.perception.propose_regional_transfer(1, (8, 8, 16, 16), (40, 40), readout=tool)
     original = proposal["original"]
-    source = mind.memory.dense_percept(mind.memory.episodes[1])
-    codes = mind.codec.model._net.codes().to(torch.complex128)
+    source = mind.perception.history.dense_percept(mind.perception.history.episodes[1])
+    codes = mind.perception.codec.model._net.codes().to(torch.complex128)
     mean = tool.correction_mean
     expected = []
     for source_row, source_slot, row, slot in proposal["mapping"].tolist():
@@ -114,7 +116,7 @@ def test_proposal_matches_independent_current_probes_and_bound_sums(mind, tmp_pa
         expected.append(tool.model((left - right).to(torch.complex64)[None])[0])
     torch.testing.assert_close(proposal["differences"], torch.stack(expected), rtol=1e-6, atol=1e-6)
     for row in proposal["mapping"][:, 2].unique().tolist():
-        terms = torch.zeros((64, mind.codec.dim), dtype=torch.complex128)
+        terms = torch.zeros((64, mind.perception.codec.dim), dtype=torch.complex128)
         for index, (_, _, target_row, slot) in enumerate(proposal["mapping"].tolist()):
             if row == target_row:
                 terms[slot] = proposal["differences"][index].to(torch.complex128) * codes[slot]
@@ -137,18 +139,20 @@ def test_proposal_matches_independent_current_probes_and_bound_sums(mind, tmp_pa
 
 def test_successive_edits_save_reload_undo_and_preserve_prior_sources(mind, tmp_path):
     tool = readout_for(mind, tmp_path)
-    retained = content_digest(mind.memory.state())
+    retained = content_digest(mind.perception.history.state())
     original = content_digest(mind.working.content.state())
-    mind.exchange_features(0, [1, 3], handles=[0, 1])
+    mind.perception.exchange_features(0, [1, 3], handles=[0, 1])
     original_patterns = deepcopy(mind.working.provenance["patterns"])
     pre_transfer = content_digest(mind.working.content.state())
-    first = mind.transfer_region(1, (8, 8, 16, 16), (40, 40), readout=tool)
+    first = mind.perception.transfer_region(1, (8, 8, 16, 16), (40, 40), readout=tool)
     first_content = deepcopy(mind.working.content)
-    second_proposal = mind.propose_regional_transfer(1, (48, 48, 16, 16), (8, 8), readout=tool)
+    second_proposal = mind.perception.propose_regional_transfer(
+        1, (48, 48, 16, 16), (8, 8), readout=tool
+    )
     assert content_digest(second_proposal["original"].state()) == content_digest(
         first_content.state()
     )
-    second = mind.install_regional_transfer(second_proposal)
+    second = mind.perception.install_regional_transfer(second_proposal)
     assert first["history_steps"] == 2 and second["history_steps"] == 3
     assert byte_equal(mind.working.content.raw[1:], first_content.raw[1:])
     assert mind.working.provenance["sources"] == [0, 1]
@@ -156,19 +160,25 @@ def test_successive_edits_save_reload_undo_and_preserve_prior_sources(mind, tmp_
     assert mind.working_origin == "constructed" and mind.working_held
     path = tmp_path / "constructed.pt"
     torch.save(mind.state(), path)
-    restored = NativeMind.from_state(mind.codec, torch.load(path, weights_only=True))
-    assert torch.equal(restored.render_working(), mind.render_working())
-    restored.undo_working()
+    restored = restore_visual_mind(mind.perception.codec, torch.load(path, weights_only=True))
+    assert torch.equal(restored.perception.render_working(), mind.perception.render_working())
+    restored.perception.undo_working()
     assert content_digest(restored.working.content.state()) == content_digest(first_content.state())
-    restored.undo_working()
+    restored.perception.undo_working()
     assert content_digest(restored.working.content.state()) == pre_transfer
-    restored.undo_working()
+    restored.perception.undo_working()
     assert content_digest(restored.working.content.state()) == original
-    assert content_digest(restored.memory.state()) == retained
+    assert content_digest(restored.perception.history.state()) == retained
 
 
 @pytest.mark.parametrize(
-    "damage", ["content", "mapping", "differences", "working", "held", "weights", "bank", "source"]
+    "mind,damage",
+    [
+        (False, damage)
+        for damage in ("content", "mapping", "differences", "working", "held", "weights", "bank")
+    ]
+    + [(True, "source")],
+    indirect=["mind"],
 )
 def test_stale_or_tampered_proposals_never_install(mind, tmp_path, damage):
     tool = readout_for(mind, tmp_path)
@@ -180,16 +190,18 @@ def test_stale_or_tampered_proposals_never_install(mind, tmp_path, damage):
     elif damage == "differences":
         proposal["differences"][0, 0] += 1
     elif damage == "working":
-        mind.blend_working(1, 0)
+        mind.perception.blend_working(1, 0)
     elif damage == "held":
         mind.hold()
     elif damage == "weights":
         with torch.no_grad():
             tool.model.alpha.add_(0.01)
     elif damage == "bank":
-        mind.bank.vectors[0, 0] += 1
+        mind.perception.bank.vectors[0, 0] += 1
     else:
-        mind.memory.episodes[1]["scales"].mul_(0.9)
+        record = mind.perception.history.record_at(1)
+        record["scales"].mul_(0.9)
+        replace_visual_record(mind, 1, record)
     before = content_digest(mind.state())
     with pytest.raises(ValueError):
         install_regional_transfer(mind, proposal)
@@ -201,7 +213,7 @@ def test_stale_or_tampered_proposals_never_install(mind, tmp_path, damage):
 )
 def test_saved_corruption_fails_even_with_rehashed_journal(mind, tmp_path, damage):
     tool = readout_for(mind, tmp_path)
-    mind.transfer_region(1, (8, 8, 16, 16), (8, 8), readout=tool)
+    mind.perception.transfer_region(1, (8, 8, 16, 16), (8, 8), readout=tool)
     state = mind.state()
     work = state["working"]
     operation = work["provenance"]["operation"]
@@ -221,7 +233,7 @@ def test_saved_corruption_fails_even_with_rehashed_journal(mind, tmp_path, damag
         operation["readout_namespace"]["dimension"] += 1
     rehash_working(work)
     with pytest.raises(ValueError):
-        NativeMind.from_state(mind.codec, state)
+        restore_visual_mind(mind.perception.codec, state)
 
 
 def test_resource_and_history_failures_preserve_work(mind, tmp_path):
@@ -232,7 +244,7 @@ def test_resource_and_history_failures_preserve_work(mind, tmp_path):
         install_regional_transfer(mind, proposal, max_history_bytes=1)
     assert content_digest(mind.state()) == before
     # Enough to read the scene, insufficient for even one inference batch.
-    mind.codec.model.max_vector_bytes = 8_000
+    mind.perception.codec.model.max_vector_bytes = 8_000
     with pytest.raises(ValueError, match="max_vector_bytes"):
         propose_regional_transfer(mind, 1, (8, 8, 16, 16), (40, 40), readout=tool)
     assert content_digest(mind.state()) == before
@@ -248,7 +260,7 @@ def test_native_cli_transfers_and_persists_current_work(tmp_path, codec):
     readout = readout_for(active, tmp_path)
     artifact = tmp_path / "readout.pt"
     readout.save(artifact)
-    expected = active.transfer_region(1, (8, 8, 16, 16), (40, 40), readout=readout)
+    expected = active.perception.transfer_region(1, (8, 8, 16, 16), (40, 40), readout=readout)
     result = cli.main(
         [
             "--home",

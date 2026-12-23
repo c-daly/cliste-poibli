@@ -13,7 +13,7 @@ poetry run cliste memory recall --load second.pt --text rain
 poetry run cliste memory goal --load second.pt --text garden --after 5 --save goal.pt
 ```
 
-Recall prints a JSON list of matching experiences and their members. The CLI renders compatible text vectors as text, and uses content digests for other states. Observe, ask and goal require a new `--save` destination. Recall is read-only. `--vectors path.pt` accepts a file containing one or more finite `complex64` vectors of the memory width instead of `--text`.
+Recall prints a JSON list of matching experiences and their members. The CLI renders compatible text vectors as text, uses content digests for other ordinary states, and includes coordinate-space, producer, width and precision information alongside the digest of explicitly represented members. Observe, ask and goal require a new `--save` destination. Recall is read-only. New CLI memories use the default width. When continuing a declared-width memory created through the API, text uses that memory's width where the text codec supports it. `--vectors path.pt` accepts a file containing one or more finite `complex64` vectors of the memory width instead of `--text`.
 
 ## Digital text readback
 

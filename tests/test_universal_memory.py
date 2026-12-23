@@ -260,7 +260,7 @@ def test_one_part_identities_are_preserved_after_associative_use(tmp_path):
 
 
 def test_chunked_scores_keep_all_members_and_tied_experiences(monkeypatch):
-    from cliste.core import memory
+    from cliste.core import history
 
     m = Memory()
     x, a, b, c, d, _ = vectors()
@@ -269,7 +269,7 @@ def test_chunked_scores_keep_all_members_and_tied_experiences(monkeypatch):
     m.observe(torch.stack((b, x)))
     questions = torch.stack((x, b, c))
     full = [m.scores(questions, experiences=all_parts) for all_parts in (False, True)]
-    monkeypatch.setattr(memory, "_SCORE_ELEMENTS", 2 * m.dim)
+    monkeypatch.setattr(history, "_SCORE_ELEMENTS", 2 * m.dim)
     for experiences, reference in zip((False, True), full, strict=True):
         torch.testing.assert_close(
             m.scores(questions, experiences=experiences), reference, atol=1e-13, rtol=0
@@ -348,8 +348,7 @@ def test_historical_flat_width_keeps_its_settings_on_memory_only_save(tmp_path):
     assert byte_equal(resumed.memory.times, mind.memory.times)
     assert byte_equal(resumed.memory.states, mind.memory.states)
     assert byte_equal(resumed.memory.future(3), mind.memory.future(3))
-    with pytest.raises(ValueError, match="2048"):
-        Memory(128)
+    assert Memory(128).context.givens == g
 
 
 def test_previous_wholes_are_valid_foreign_parts_even_when_seeds_match(tmp_path):

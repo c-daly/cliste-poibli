@@ -10,7 +10,7 @@ from PIL import Image, PngImagePlugin
 import pytest
 
 from cliste.core.tensors import content_digest
-from cliste.native.teaching_workspace import TeachingWorkspace
+from cliste.life.teaching_workspace import TeachingWorkspace
 from cliste.viewer.teaching import create_app
 from test_teaching_workspace import (
     cards,  # noqa: F401
@@ -25,13 +25,23 @@ from test_teaching_workspace import (
 
 def retained_state(workspace, learner):
     with workspace._transaction() as db:
-        mind, teaching, cards = workspace._load(db, learner)
+        loaded = workspace._load(db, learner)
+        mind, teaching, cards = loaded.mind, loaded.teaching, loaded.cards
         return dict(
             memory=content_digest(mind.memory.state()),
-            bank=content_digest((mind.bank.vectors[: mind.bank.n], mind.bank.slots[: mind.bank.n])),
+            bank=content_digest(
+                (
+                    mind.perception.bank.vectors[: mind.perception.bank.n],
+                    mind.perception.bank.slots[: mind.perception.bank.n],
+                )
+            ),
             teaching=content_digest(teaching.state()),
             cards=cards,
-            recurrence=content_digest(mind.recurrence.state()) if mind.recurrence else None,
+            recurrence=(
+                content_digest(mind.perception.recurrence.state())
+                if mind.perception.recurrence
+                else None
+            ),
         )
 
 
@@ -213,13 +223,13 @@ def test_slow_alignment_keeps_ordinary_answers_and_does_not_revise_learning(
 def test_slow_alignment_http_validates_without_querying_or_changing_state(
     workspace, cards, monkeypatch
 ):
-    from cliste.native.mind import NativeMind
+    from cliste.life.visual.perception import VisualPerception
 
     learner = workspace.create_learner("Slow query validation")["id"]
     route = f"/api/learners/{learner}/recurrence/alignment"
     calls = []
     monkeypatch.setattr(
-        NativeMind, "associate_recurrence_alignment", lambda *a, **k: calls.append(k)
+        VisualPerception, "associate_recurrence_alignment", lambda *a, **k: calls.append(k)
     )
     with TestClient(create_app(workspace)) as client:
         assert client.post(route, json={"card_id": cards[0]}).status_code == 400

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from cliste.codecs.features import DensePercept
-from cliste.native.reading import (
+from cliste.codecs.visual_reading import (
     LineReader,
     SequenceCodebook,
     read_features,
@@ -178,12 +178,18 @@ def test_sequence_vsa_restarts_from_deterministic_codebook_and_detects_missing_e
         first.encode("c")
 
 
-def test_full_dimension_sequence_recovers_the_supported_capacity():
-    book = SequenceCodebook()
-    text = "".join(book.alphabet[(index * 7) % len(book.alphabet)] for index in range(255))
+@pytest.mark.parametrize("dim,length", [(2048, 31), (16384, 255)])
+def test_sequence_recovers_supported_capacity(dim, length):
+    book = SequenceCodebook() if dim == 2048 else SequenceCodebook(dim=dim)
+    assert book.dim == dim
+    text = "".join(book.alphabet[(index * 7) % len(book.alphabet)] for index in range(length))
     result = book.decode(book.encode(text))
     assert result["terminated"]
     assert result["text"] == text
+
+
+def test_default_visual_reader_uses_the_common_width():
+    assert LineReader().dim == 2048
 
 
 def test_reader_checkpoint_preserves_behavior_and_explicit_codec_namespace(tmp_path):

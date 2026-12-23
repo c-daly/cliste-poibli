@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from cliste.native import media_sources as media
+from cliste.life import media_sources as media
 
 
 def png(width=43, height=29, color="red"):

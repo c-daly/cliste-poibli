@@ -9,11 +9,12 @@ import pytest
 import torch
 
 from cliste.codecs.audio import AudioCodec, AudioSpec, AudioStream, acoustic_frames, mel_bank
-from cliste.native.audio import AudioMemory
+from cliste.life.acoustic_memory import AudioMemory
 from cliste.core.similarity import cosine
-from cliste.core.vsa import coordinate_key
+from cliste.core.vsa import bind, bundle, coordinate_key, unbind
 from cliste.codecs.audio_candidates import RobustAudioCodec
-from cliste.native.mind import NativeMind
+from cliste.life.visual.perception import create_visual_mind
+from cliste.life.visual.snapshot import restore as restore_visual_mind
 from test_native_audio import sound
 from native_fixtures import codec, execution, picture, assert_state  # noqa: F401
 
@@ -109,42 +110,102 @@ def test_gain_stable_content_keeps_recoverable_level(mapping):
     )
 
 
-def test_batched_context_recall_matches_scalar_and_legacy(codec):
-    mind = NativeMind(codec, max_patterns=8)
-    for i in range(4):
-        mind.observe(picture(64, 64, i), ticks=400, acquire=False)
+def test_batched_raw_recall_matches_scalar_and_qualifies_fixed_legacy_policies(codec, monkeypatch):
+    # Small chunks exercise the same bounded merge used for a large retained bank.
+    from cliste.life import acoustic_memory as audio_module
+
+    monkeypatch.setattr(audio_module, "_BANK_BATCH", 2)
     calibration = torch.cat([sound(i) for i in range(1, 6)])
     for encoder in (
         AudioCodec.calibrate(calibration, AudioSpec(dim=2048)),
         RobustAudioCodec.calibrate(calibration, "relative_logmel", "linear", AudioSpec(dim=2048)),
     ):
-        memory = AudioMemory(encoder)
+        mind = create_visual_mind(codec, max_patterns=8)
+        for i in range(4):
+            mind.observe(picture(64, 64, i), ticks=400, acquire=False)
+        memory = AudioMemory(encoder, mind.memory)
         vectors = torch.stack([encoder.encode(sound(i + 10)) for i in range(4)])
-        for i in (2, 0, 3, 1):
-            memory.append(vectors[i], mind.contexts[i])
-        queries = torch.cat((vectors, vectors * 0.8, torch.randn(2, 2048, dtype=torch.complex64)))
-        batch = memory.query_many(queries, mind.contexts, batch_size=3)
-        for q, b in zip(queries, batch):
-            scalar = memory.query(q, mind.contexts)
+        order = [2, 0, 3, 1]
+        clocks = mind.contexts.clone()
+        for i in order:
+            member, target = memory.member(vectors[i]), mind.memory.whole_at(i)
+            mind.admit_encoded([member, target], ticks=0, projection=target, select_working=False)
+        missing = torch.randn(
+            2, 2048, dtype=torch.complex64, generator=torch.Generator().manual_seed(83)
+        )
+        queries = torch.cat((vectors, vectors * 0.8, missing))
+        batch = memory.query_many(queries, batch_size=3)
+        raw_scores = cosine(queries, vectors[order])
+
+        # Reconstruct the previous score and context cleanup solely as a matched
+        # historical control. None of these role-bound vectors enter Memory.
+        g = torch.Generator().manual_seed(encoder.spec.seed + 2)
+        phases = torch.rand(2, encoder.spec.dim, generator=g) * (2 * math.pi)
+        roles = torch.polar(torch.ones_like(phases), phases)
+
+        def normalize(value):
+            return value / value.abs().square().mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
+
+        old_rows = torch.stack(
+            [
+                bundle(
+                    torch.stack((bind(normalize(vectors[i]), roles[0]), bind(clocks[i], roles[1])))
+                )
+                for i in order
+            ]
+        )
+        old_scores = cosine(queries, unbind(old_rows, roles[0]))
+        old_outcomes = []
+        for q, scores in zip(queries, old_scores):
+            ranking = scores.argsort(descending=True)
+            index = int(ranking[0])
+            score = float(scores[index])
+            margin = score - float(scores[ranking[1]])
+            cleaned = unbind(old_rows[index] - bind(normalize(q), roles[0]), roles[1])
+            temporal_scores = cosine(cleaned[None], clocks)[0]
+            temporal_order = temporal_scores.argsort(descending=True)
+            candidate = int(temporal_order[0])
+            context_score = float(temporal_scores[candidate])
+            context_margin = context_score - float(temporal_scores[temporal_order[1]])
+            policy = encoder.spec
+            if score < policy.score_threshold or context_score < policy.context_threshold:
+                status = "below_threshold"
+            elif margin < policy.margin_threshold or context_margin < policy.context_margin:
+                status = "ambiguous"
+            else:
+                status = "accepted"
+            old_outcomes.append((status, candidate if status == "accepted" else None))
+
+        for index, (q, b) in enumerate(zip(queries, batch)):
+            scalar = memory.query(q)
             for k in ("status", "episode", "candidate", "audio_row"):
                 assert b[k] == scalar[k]
-            for k in ("score", "margin", "context_score", "context_margin"):
+            for k in ("score", "margin"):
                 assert b[k] == pytest.approx(scalar[k], abs=1e-6)
+            assert torch.allclose(torch.tensor(scalar["scores"][4:]), raw_scores[index], atol=1e-6)
+            assert scalar["score"] == pytest.approx(float(raw_scores[index].max()), abs=1e-6)
+        assert [(b["status"], b["episode"]) for b in batch] == old_outcomes
+        assert [b["episode"] for b in batch[:8]] == list(range(4)) * 2
+        assert [b["status"] for b in batch[8:]] == ["below_threshold"] * 2
 
 
-def test_versioned_native_audio_restart_preserves_visual_state(codec):
-    mind = NativeMind(codec, max_patterns=8)
+def test_versioned_native_audio_restart_preserves_visual_and_acoustic_state(codec):
+    mind = create_visual_mind(codec, max_patterns=8)
     for i in range(3):
         mind.observe(picture(64, 64, i), ticks=400, acquire=False)
-    original = mind.state()
+    original = mind.memory.read_view()
     encoder = RobustAudioCodec.calibrate(
         torch.cat([sound(i) for i in range(1, 6)]), "pcen", "linear", replace(AudioSpec(), dim=4096)
     )
-    mind.enable_audio(encoder.configuration())
+    mind.perception.enable_audio(encoder.configuration())
     for i in (2, 0, 1):
-        mind.remember_audio(sound(i + 10, 24000), i)
-    loaded = NativeMind.from_state(codec, mind.state())
-    assert loaded.audio.codec.identity == encoder.identity
+        mind.perception.remember_audio(sound(i + 10, 24000), i)
+    loaded = restore_visual_mind(codec, mind.state())
+    assert loaded.perception.audio.codec.identity == encoder.identity
     for i in range(3):
-        assert loaded.recall_audio(sound(i + 10, 24000))["episode"] == i
-    assert_state(original["memory"], loaded.state()["base"]["memory"])
+        assert loaded.perception.recall_audio(sound(i + 10, 24000))["episode"] == i
+        assert torch.equal(loaded.memory.whole_at(i), original.whole_at(i))
+        assert torch.equal(loaded.memory.time_at(i), original.time_at(i))
+        (encoded,) = loaded.perception.audio.sounds_at(i)
+        assert torch.equal(encoded, encoder.encode(sound(i + 10, 24000)))
+    assert_state(mind.memory.state(), loaded.memory.state())

@@ -69,7 +69,7 @@ class Givens:
     time_dim: int = 2048  # Cliste's context size: a block of its own in every trace, beside content
     bands: tuple[tuple[int, int], ...] | None = None  # (tau, dims) over time_dim; None: default
     blend_from: int = 100  # bands with tau >= this take in a little of each moment's content
-    blend_scale: float = 1.0  # beta = blend_scale / sqrt(tau)
+    blend_scale: float = 0.0  # nonzero only for historical content-blended clocks
     now_from: int = 10_000  # "now" compares contexts on bands with tau >= this
     now_gamma: float = 1.0
     find_sharpness: float = 50.0
@@ -105,13 +105,29 @@ class Givens:
             raise ValueError(f"colour_weight applies only to {OPPONENT}, not {self.encoder}")
         if self.bands is None:
             object.__setattr__(self, "bands", default_bands(self.time_dim))
+        else:
+            if not isinstance(self.bands, (tuple, list)) or any(
+                not isinstance(band, (tuple, list)) or len(band) != 2 for band in self.bands
+            ):
+                raise ValueError("expected temporal bands of (tau, dimensions)")
+            # A continuing clock must keep the same settings throughout its life.
+            object.__setattr__(self, "bands", tuple(tuple(band) for band in self.bands))
         assert self.bands is not None
+        if any(
+            not isinstance(t, (int, float))
+            or not math.isfinite(t)
+            or t < 1
+            or type(d) is not int
+            or d < 1
+            for t, d in self.bands
+        ):
+            raise ValueError("every band needs tau >= 1 tick and at least one dimension")
         if sum(d for _, d in self.bands) != self.time_dim:
             raise ValueError(f"the bands' dimensions must add up to time_dim {self.time_dim}")
-        if any(t < 1 or d < 1 for t, d in self.bands):
-            raise ValueError("every band needs tau >= 1 tick and at least one dimension")
         if not self.blend_from > 1:
             raise ValueError("blend_from must be above 1: the fast band stays pure clock")
+        if not isinstance(self.blend_scale, (int, float)) or not math.isfinite(self.blend_scale):
+            raise ValueError("blend_scale must be finite")
         if self.innate_vision is not None:
             if self.channels != 3:
                 raise ValueError("innate vision needs colour eyes (channels 3)")
@@ -151,6 +167,11 @@ class Givens:
     @property
     def features(self) -> int:
         return self.patch * self.patch * self.channels
+
+    @property
+    def origin_dim(self) -> int:
+        """The life width of the observed/recalled role vectors."""
+        return self.dim
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1, sort_keys=True)

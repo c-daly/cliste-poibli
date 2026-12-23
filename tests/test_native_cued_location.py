@@ -5,8 +5,11 @@ import json
 import pytest
 import torch
 
-from cliste.native import cued_edit
-from cliste.native.cued_edit import (
+from native_fixtures import install_visual_records
+
+
+from cliste.life.visual import cued_edit
+from cliste.life.visual.cued_edit import (
     _geometry_scores,
     _geometry_tolerance,
     _rank_geometry,
@@ -17,8 +20,8 @@ from cliste.native.cued_edit import (
 )
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.placement import OFFSETS, central_support, compose_placements
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from cliste.life.visual.placement import OFFSETS, central_support, compose_placements
 from cliste.core.packing import quantize
 from test_native_cooperative import prepared
 from test_native_working_operations import (  # noqa: F401
@@ -51,14 +54,14 @@ def location_fixture(
 ):
     """Synthetic accepted scene; the geometry and edits use actual retained rows."""
     generator = torch.Generator().manual_seed(891)
-    angles = torch.rand((64, mind.codec.dim), generator=generator) * 6.28
+    angles = torch.rand((64, mind.perception.codec.dim), generator=generator) * 6.28
     features = torch.polar(torch.ones_like(angles), angles)
-    codes = mind.codec.model._net.codes().cpu()
+    codes = mind.perception.codec.model._net.codes().cpu()
     eligible = torch.ones(64, dtype=torch.bool)
     support = central_support(eligible)
     hypotheses = compose_placements(features, codes, support)
     raw = torch.randn(
-        (len(mind.memory.episodes[0]["packed"]), mind.codec.dim),
+        (len(mind.perception.history.episodes[0]["packed"]), mind.perception.codec.dim),
         dtype=torch.complex64,
         generator=generator,
     )
@@ -67,12 +70,14 @@ def location_fixture(
         raw[0] = raw[region]
     if zero:
         raw.zero_()
-    record = mind.memory.episodes[0]
+    records = mind.perception.history.episodes
+    record = records[0]
     record["packed"], record["scales"] = quantize(raw, 8)
     # An equally good cue occurs in another episode. Refinement must not even
     # search it: the already accepted scene is part of the operation's contract.
-    other = mind.memory.episodes[1]
+    other = records[1]
     other["packed"], other["scales"] = quantize(hypotheses[0:1].expand(len(other["packed"]), -1), 8)
+    install_visual_records(mind, records)
     if no_support:
         eligible.zero_()
         eligible[0] = True
@@ -92,11 +97,13 @@ def location_fixture(
         selected_stage="ordinary",
         stages_executed=["ordinary"],
         arms={"ordinary": dict(policies={"baseline": decision}, placement=placement)},
-        responses={0: mind.memory.dense_percept(record)} if status == "accepted" else {},
+        responses=(
+            {0: mind.perception.history.dense_percept(record)} if status == "accepted" else {}
+        ),
         phase_zero_features=features,
         place_codes=codes,
         phase_eligible=phase_eligible,
-        codec_identity=list(mind.codec.identity),
+        codec_identity=list(mind.perception.codec.identity),
     )
     calls = []
 
@@ -120,14 +127,14 @@ def test_corrects_all_signed_offsets_and_region_without_changing_scene(
     baseline, tool, calls = location_fixture(monkeypatch, mind, tmp_path, offset=offset)
     baseline_digest = content_digest(proposal_metadata(baseline))
     mind.hold()
-    mind.begin_scene_recall()
-    before, last = content_digest(mind.state()), mind.last_query_vector
+    mind.perception.begin_scene_recall()
+    before, last = content_digest(mind.state()), mind.perception.last_query_vector
 
     def forbidden(*args, **kwargs):
         pytest.fail("refinement encoded pixels or searched all memory again")
 
-    monkeypatch.setattr(mind.codec, "features", forbidden)
-    monkeypatch.setattr(mind, "_scan_query_matrix", forbidden)
+    monkeypatch.setattr(mind.perception.codec, "features", forbidden)
+    monkeypatch.setattr(mind.perception, "_scan_query_matrix", forbidden)
     refined = refine_cued_edit(mind, baseline, readout=tool)
     assert len(calls) == 1
     assert refined["search"] is baseline["search"]
@@ -142,7 +149,7 @@ def test_corrects_all_signed_offsets_and_region_without_changing_scene(
     assert refined["geometry_evidence"]["scores"].shape == (9, 4)
     assert content_digest(proposal_metadata(baseline)) == baseline_digest
     assert content_digest(mind.state()) == before
-    assert content_digest(mind.last_query_vector) == content_digest(last)
+    assert content_digest(mind.perception.last_query_vector) == content_digest(last)
     json.dumps(proposal_metadata(refined), allow_nan=False)
     assert "geometry_evidence" not in proposal_metadata(refined)
     assert "_geometry_input_proof" not in proposal_metadata(baseline)
@@ -150,8 +157,8 @@ def test_corrects_all_signed_offsets_and_region_without_changing_scene(
     expected = tool.predict(
         original,
         torch.tensor([refined["memory_slots"]]),
-        mind.codec,
-        mind.bank.vectors[: mind.bank.n],
+        mind.perception.codec,
+        mind.perception.bank.vectors[: mind.perception.bank.n],
     )[0]
     assert byte_equal(refined["arms"]["learned_continuous"]["difference"], expected)
     refined["original"].raw.zero_()
@@ -216,12 +223,12 @@ def test_refinement_preserves_saved_old_schema_and_new_history_undo(monkeypatch,
         state = mind.state()
         operation = state["working"]["provenance"]["operation"]
         assert ("geometry_refinement" in operation) == (value is refined)
-        restored = NativeMind.from_state(mind.codec, state)
+        restored = restore_visual_mind(mind.perception.codec, state)
         assert content_digest(restored.working.content.state()) == content_digest(
             value["arms"]["learned_continuous"]["content"].state()
         )
-        assert torch.equal(restored.render_working(), mind.render_working())
-        restored.undo_working()
+        assert torch.equal(restored.perception.render_working(), mind.perception.render_working())
+        restored.perception.undo_working()
         assert content_digest(restored.working.content.state()) == content_digest(
             value["original"].state()
         )
@@ -257,7 +264,7 @@ def test_rehashed_saved_refinement_rejects_corrupted_geometry(monkeypatch, mind,
     description["evidence_sha256"] = content_digest(evidence)
     rehash_working(work)
     with pytest.raises(ValueError, match="geometry"):
-        NativeMind.from_state(mind.codec, state)
+        restore_visual_mind(mind.perception.codec, state)
 
 
 def test_scores_match_independent_real_cosines_and_bounded_batches():

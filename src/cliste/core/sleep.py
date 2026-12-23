@@ -133,31 +133,35 @@ def enrich(mind: Mind, report: ReplayReport) -> dict[int, dict[str, float]]:
 
 def consolidate(mind: Mind, rep: ReplayReport | None = None) -> SleepReport:
     """Update lasting structure using the supplied replay, without selecting it."""
-    start = time.perf_counter()
-    units = mind.units
-    descriptions = mind.episodes._descriptions.rows
-    stored = units.read_descriptions(descriptions) if len(descriptions) else []
-    extra = rep.reading if rep is not None else []
-    first_join = units.joins
-    sequences, added = learn_joins(stored + extra, units, mind.givens.min_pair, never=units.space)
-    made = list(zip(units.left_id[first_join:], units.right_id[first_join:]))
-    spelled = units.spellings([i for pair in made for i in pair])
-    joins = list(zip(spelled[0::2], spelled[1::2]))
-    mind.beliefs.grow_to(mind.units.size)
-    if stored:
-        mind.episodes.replace_descriptions(mind.units.describe_many(sequences[: len(stored)]))
-    merges = mind.appearances.merge()
-    mind.beliefs.fade_second(mind.givens.second_fade)
-    gains = enrich(mind, rep) if rep is not None else {}
-    seconds = time.perf_counter() - start
-    return SleepReport(
-        added, merges, seconds, mind.units.size, len(stored), joins, replay=rep, gains=gains
-    )
+    with mind._writer_lock, mind.episodes._capture_lock():
+        start = time.perf_counter()
+        units = mind.units
+        descriptions = mind.episodes._description_vectors
+        stored = units.read_descriptions(descriptions) if len(descriptions) else []
+        extra = rep.reading if rep is not None else []
+        first_join = units.joins
+        sequences, added = learn_joins(
+            stored + extra, units, mind.givens.min_pair, never=units.space
+        )
+        made = list(zip(units.left_id[first_join:], units.right_id[first_join:]))
+        spelled = units.spellings([i for pair in made for i in pair])
+        joins = list(zip(spelled[0::2], spelled[1::2]))
+        mind.beliefs.grow_to(mind.units.size)
+        if stored:
+            mind.episodes.replace_descriptions(mind.units.describe_many(sequences[: len(stored)]))
+        merges = mind.appearances.merge()
+        mind.beliefs.fade_second(mind.givens.second_fade)
+        gains = enrich(mind, rep) if rep is not None else {}
+        seconds = time.perf_counter() - start
+        return SleepReport(
+            added, merges, seconds, mind.units.size, len(stored), joins, replay=rep, gains=gains
+        )
 
 
 def sleep(mind: Mind, *, budget: int = 0, now_tick: int = 0, mode: str = "signals") -> SleepReport:
-    start = time.perf_counter()
-    rep = replay(mind, budget, now_tick, mode) if mode != "none" and budget > 0 else None
-    report = consolidate(mind, rep)
-    report.seconds = time.perf_counter() - start
-    return report
+    with mind._writer_lock:
+        start = time.perf_counter()
+        rep = replay(mind, budget, now_tick, mode) if mode != "none" and budget > 0 else None
+        report = consolidate(mind, rep)
+        report.seconds = time.perf_counter() - start
+        return report

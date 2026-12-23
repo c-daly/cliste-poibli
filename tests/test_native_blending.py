@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from cliste.native.blending import (
+from cliste.life.visual.blending import (
     CandidateFeatures,
     blend_features,
     compose_cue,
@@ -13,8 +13,9 @@ from cliste.native.blending import (
 )
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.patterns import PatternBank, VocabularyConfig
+from cliste.life.visual.perception import create_visual_mind
+from cliste.core.patterns import PatternBank, VocabularyConfig
+from native_fixtures import replace_visual_record
 from test_native_working_operations import codec, execution, picture  # noqa: F401
 
 # ruff: noqa: F811
@@ -193,7 +194,7 @@ def test_parent_matching_uses_same_fixed_matrix_shape_on_admission_and_reload(mo
 
 
 def test_native_endpoint_parity_hidden_pixel_isolation_and_no_candidate_acquisition(codec):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     pixels = picture(3)
     mind.observe(pixels)
     visible = torch.ones_like(pixels, dtype=torch.bool)
@@ -202,25 +203,37 @@ def test_native_endpoint_parity_hidden_pixel_isolation_and_no_candidate_acquisit
     hidden_changed = encode_cue(mind, pixels.masked_fill(~visible, 255), visible)
     assert byte_equal(cue.features, hidden_changed.features)
     baseline = content_digest(
-        (mind.bank.vectors[: mind.bank.n], mind.memory.episodes, cue.features)
+        (
+            mind.perception.bank.vectors[: mind.perception.bank.n],
+            mind.perception.history.episodes,
+            cue.features,
+        )
     )
-    replacements = mind.bank.vectors[: mind.bank.n].roll(-1, 0)
+    replacements = mind.perception.bank.vectors[: mind.perception.bank.n].roll(-1, 0)
     for alpha, cleanup, replacement in (
         (0, "none", None),
         (1, "acquired", None),
         (1, "acquired", replacements),
     ):
         vector, info = compose_cue(mind, cue, alpha, replacement_vectors=replacement)
-        original, old_info = mind._encode_query(pixels, visible, cleanup, None, replacement)
+        original, old_info = mind.perception._encode_query(
+            pixels, visible, cleanup, None, replacement
+        )
         assert byte_equal(vector, original)
         assert info["visible_features"] == old_info["visible_features"]
         assert info["cleanup_matches"] == old_info["cleanup_matches"]
-        expected = mind.query(pixels, visible, cleanup, replacement_vectors=replacement)
+        expected = mind.perception.query(pixels, visible, cleanup, replacement_vectors=replacement)
         actual = query_blended(mind, pixels, visible, alpha, replacement_vectors=replacement)
         for key in ("status", "episode", "top_score", "margin", "scores", "regions"):
             assert actual[key] == expected[key]
     assert (
-        content_digest((mind.bank.vectors[: mind.bank.n], mind.memory.episodes, cue.features))
+        content_digest(
+            (
+                mind.perception.bank.vectors[: mind.perception.bank.n],
+                mind.perception.history.episodes,
+                cue.features,
+            )
+        )
         == baseline
     )
     with pytest.raises(ValueError, match="namespace"):
@@ -231,11 +244,11 @@ def test_native_endpoint_parity_hidden_pixel_isolation_and_no_candidate_acquisit
     with pytest.raises(ValueError, match="correspond"):
         compose_cue(mind, cue, 1, replacement_vectors=cue.features)
     with pytest.raises(ValueError, match="require acquired"):
-        mind.query(pixels, visible, "none", replacement_vectors=replacements)
+        mind.perception.query(pixels, visible, "none", replacement_vectors=replacements)
 
 
 def test_batched_scan_matches_individual_search_and_only_explicit_apply_changes_work(codec):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     pixels = picture(8)
     mind.observe(pixels)
     mind.working = None
@@ -243,13 +256,15 @@ def test_batched_scan_matches_individual_search_and_only_explicit_apply_changes_
     encoded = [compose_cue(mind, cue, alpha) for alpha in (0, 0.5, 1)]
     vectors, infos = zip(*encoded)
     expected = [
-        mind._query_result(dict(mind.search_vector(vector), **info), "baseline")
+        mind.perception._query_result(
+            dict(mind.perception.search_vector(vector), **info), "baseline"
+        )
         for vector, info in encoded
     ]
     before = content_digest(mind.state())
-    mind.configure_recall_cache(1024**2)
+    mind.perception.configure_recall_cache(1024**2)
     results = search_composed_batch(mind, vectors, infos)
-    assert mind.recall_cache_info()["fingerprint_calls"] == 2
+    assert mind.perception.recall_cache_info()["fingerprint_calls"] == 2
     assert content_digest(mind.state()) == before
     for result, control in zip(results, expected):
         actual = result["policies"]["baseline"]
@@ -257,24 +272,26 @@ def test_batched_scan_matches_individual_search_and_only_explicit_apply_changes_
         assert (actual["status"], actual["episode"]) == (control["status"], control["episode"])
     search_composed_batch(mind, vectors, infos, apply=True)
     assert mind.working.episode == 0
-    assert byte_equal(mind.last_query_vector, vectors[-1].cpu())
+    assert byte_equal(mind.perception.last_query_vector, vectors[-1].cpu())
 
 
 def test_batched_closing_integrity_check_rejects_mutation_before_commit(codec, monkeypatch):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     pixels = picture(10)
     mind.observe(pixels)
     cue = encode_cue(mind, pixels, torch.ones_like(pixels, dtype=torch.bool))
     vector, info = compose_cue(mind, cue, 0.5)
     working = content_digest(mind.working.content.state())
-    original = mind._scan_query_matrix
+    original = mind.perception._scan_query_matrix
 
     def mutate(*args):
         result = original(*args)
-        mind.memory.episodes[0]["packed"][0, 0] += 1
+        record = mind.perception.history.record_at(0)
+        record["packed"][0, 0] += 1
+        replace_visual_record(mind, 0, record)
         return result
 
-    monkeypatch.setattr(mind, "_scan_query_matrix", mutate)
+    monkeypatch.setattr(mind.perception, "_scan_query_matrix", mutate)
     with pytest.raises(ValueError, match="retained memory changed"):
         search_composed_batch(mind, [vector], [info], apply=True)
     assert content_digest(mind.working.content.state()) == working
@@ -284,13 +301,13 @@ def test_batched_closing_integrity_check_rejects_mutation_before_commit(codec, m
     "key", ["status", "candidate", "episode", "scores", "regions", "top_score", "margin"]
 )
 def test_composed_info_cannot_override_search_answers(codec, monkeypatch, key):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     before = content_digest(mind.state())
 
     def forbidden(*args):
         pytest.fail("invalid metadata reached search")
 
-    monkeypatch.setattr(mind._recall_cache, "fingerprint", forbidden)
+    monkeypatch.setattr(mind.perception._recall_cache, "fingerprint", forbidden)
     with pytest.raises(ValueError, match="no answer overrides"):
         search_composed_batch(
             mind,

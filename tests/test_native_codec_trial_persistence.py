@@ -10,14 +10,14 @@ import pytest
 import torch
 
 from cliste.core.intake import IntakeCursor
-from cliste.native import persistence
+from cliste.life.visual import persistence
 from cliste.codecs.vision import NativeModel
 from cliste.codecs.features import FeatureCodec
 from cliste.core.tensors import content_digest
-from cliste.native.life import NativeLife
-from cliste.native.mind import NativeMind
+from cliste.life.visual.runtime import NativeLife
+from cliste.life.visual.snapshot import restore as restore_visual_mind
 from cliste.core.snapshot_io import digest
-from cliste.native.versions import make_trial_manifest, PERMISSIONS
+from cliste.codecs.codec_versions import make_trial_manifest, PERMISSIONS
 from test_native_working_operations import (  # noqa: F401
     acquire_distinct_patterns,
     codec,
@@ -31,6 +31,17 @@ def hashes(home):
     return {str(p.relative_to(home)): digest(p) for p in home.rglob("*") if p.is_file()}
 
 
+def corrupt_producer(state, episode, checkpoint):
+    """Relabel a complete retained encounter, including its embedded digest."""
+    history = state["memory"]["history"]
+    inner = history["state"]
+    root = inner["occurrences"][episode]
+    for slot in inner["links"][root]:
+        member = inner["typed"][slot]
+        member["producer"] = (member["producer"][0], checkpoint)
+    history["digest"] = content_digest(inner)
+
+
 @pytest.fixture
 def prepared(codec, tmp_path):  # noqa: F811
     source = tmp_path / "accepted"
@@ -40,7 +51,7 @@ def prepared(codec, tmp_path):  # noqa: F811
     mind.observe_batch([picture(1), picture(2)])
     acquire_distinct_patterns(mind)
     mind.recall_episode(0)
-    mind.exchange_features(0, [1, 3], handles=[0, 1])
+    mind.perception.exchange_features(0, [1, 3], handles=[0, 1])
     cursor = IntakeCursor(
         source_kind="folder",
         source_sha256="a" * 64,
@@ -59,10 +70,10 @@ def prepared(codec, tmp_path):  # noqa: F811
     checksum = learned.save(checkpoint)
     candidate = FeatureCodec(NativeModel.load(checkpoint, expected_sha256=checksum))
     manifest = make_trial_manifest(
-        mind.codec,
+        mind.perception.codec,
         candidate,
-        mind.bank.vectors[: mind.bank.n],
-        mind.bank.slots[: mind.bank.n],
+        mind.perception.bank.vectors[: mind.perception.bank.n],
+        mind.perception.bank.slots[: mind.perception.bank.n],
         protocol_sha256="b" * 64,
     )
     return source, mind, cursor, checkpoint, candidate, manifest
@@ -87,27 +98,27 @@ def fork(prepared, tmp_path, *, active="candidate", manifest=None):
 def test_trial_fork_preserves_source_and_actual_producers(prepared, tmp_path):
     source, original, cursor, _, candidate, _ = prepared
     before = hashes(source)
-    retained = content_digest(original.memory.episodes)
+    retained = content_digest(original.perception.history.episodes)
     held = content_digest(original.working.content.state())
     home, life = fork(prepared, tmp_path)
     assert hashes(source) == before
     assert sorted(p.name for p in home.glob("*.pt")) == ["candidate-checkpoint.pt", "checkpoint.pt"]
-    assert life.mind.identity == original.identity
-    assert life.mind.acquisition_codec.identity == candidate.identity
-    assert content_digest(life.mind.memory.episodes) == retained
+    assert life.mind.perception.identity == original.perception.identity
+    assert life.mind.perception.acquisition_codec.identity == candidate.identity
+    assert content_digest(life.mind.perception.history.episodes) == retained
     assert content_digest(life.mind.working.content.state()) == held
     life.mind.observe(picture(3))
-    assert content_digest(life.mind.memory.episodes[:2]) == retained
+    assert content_digest(life.mind.perception.history.episodes[:2]) == retained
     assert content_digest(life.mind.working.content.state()) == held
-    record = life.mind.memory.episodes[-1]
+    record = life.mind.perception.history.episodes[-1]
     assert (record["state_sha256"], record["checkpoint_sha256"]) == candidate.identity
     life.intake = None
     life._save()
     loaded, actual_cursor, _ = persistence.load(home)
     assert actual_cursor is None and cursor is not None
     assert content_digest(loaded.state()) == content_digest(life.mind.state())
-    assert loaded.active_acquisition == "candidate"
-    assert torch.equal(loaded.render_working(), original.render_working())
+    assert loaded.perception.active_acquisition == "candidate"
+    assert torch.equal(loaded.perception.render_working(), original.perception.render_working())
     assert hashes(source) == before
 
 
@@ -115,21 +126,21 @@ def test_trial_fork_preserves_source_and_actual_producers(prepared, tmp_path):
 def test_real_process_restart_restores_active_work_and_exact_undo(prepared, tmp_path, active):
     home, life = fork(prepared, tmp_path, active=active)
     expected = content_digest(life.mind.state())
-    life.mind.undo_working()
+    life.mind.perception.undo_working()
     undone = content_digest(life.mind.working.content.state())
     script = """
 import json, sys, torch
 from cliste.codecs.perception import configure_perceptual_execution
-from cliste.native.persistence import load
+from cliste.life.visual.persistence import load
 from cliste.core.tensors import content_digest
 configure_perceptual_execution()
 torch.set_num_threads(2)
 mind, cursor, name = load(sys.argv[1])
 before = content_digest(mind.state())
-rendered = content_digest(mind.render_working())
-mind.undo_working()
+rendered = content_digest(mind.perception.render_working())
+mind.perception.undo_working()
 print(json.dumps(dict(before=before, undone=content_digest(mind.working.content.state()),
-active=mind.active_acquisition, cursor=cursor.to_dict(), rendered=rendered)))
+active=mind.perception.active_acquisition, cursor=cursor.to_dict(), rendered=rendered)))
 """
     process = subprocess.run(
         [sys.executable, "-c", script, str(home)],
@@ -149,7 +160,7 @@ def test_candidate_edit_readout_provenance_restart_and_undo(prepared, tmp_path):
     life.mind.observe(picture(4))
     life.intake = None
     original = content_digest(life.mind.working.content.state())
-    retained = content_digest(life.mind.memory.episodes)
+    retained = content_digest(life.mind.perception.history.episodes)
     life.exchange_features(0, [1, 3], handles=[0, 1])
     changed = content_digest(life.mind.working.content.state())
     assert changed != original
@@ -157,16 +168,16 @@ def test_candidate_edit_readout_provenance_restart_and_undo(prepared, tmp_path):
     life.exchange_features(0, [3, 5], readout=readout)
     operation = life.mind.working.provenance["operation"]
     assert operation["readout_producer"] == list(prepared[4].identity)
-    assert operation["readout"]["codec"] == list(prepared[1].identity)
+    assert operation["readout"]["codec"] == list(prepared[1].perception.identity)
     restored, _, _ = persistence.load(home)
     assert content_digest(restored.state()) == content_digest(life.mind.state())
-    restored.undo_working()
+    restored.perception.undo_working()
     assert content_digest(restored.working.content.state()) == changed
-    restored.undo_working()
+    restored.perception.undo_working()
     assert content_digest(restored.working.content.state()) == original
-    assert content_digest(restored.memory.episodes) == retained
+    assert content_digest(restored.perception.history.episodes) == retained
     with pytest.raises(ValueError, match="codec identit"):
-        restored.blend_working(0, 0.5)
+        restored.perception.blend_working(0, 0.5)
 
 
 def test_candidate_readout_without_permission_refuses_without_mutation(prepared, tmp_path):
@@ -178,7 +189,7 @@ def test_candidate_readout_without_permission_refuses_without_mutation(prepared,
     readout = readout_for(life.mind, tmp_path)
     before = content_digest(life.mind.state())
     with pytest.raises(ValueError, match="permit"):
-        life.mind.exchange_features(0, [3, 5], readout=readout)
+        life.mind.perception.exchange_features(0, [3, 5], readout=readout)
     assert content_digest(life.mind.state()) == before
 
 
@@ -193,14 +204,14 @@ def test_rehashed_constructed_work_cannot_relabel_a_registered_producer(
     if producer == "candidate":
         life.mind.release()
         life.mind.observe(picture(4))
-        life.mind.exchange_features(0, [1, 3], handles=[0, 1])
-        target = prepared[1].identity
+        life.mind.perception.exchange_features(0, [1, 3], handles=[0, 1])
+        target = prepared[1].perception.identity
     state = life.mind.state()
     state["working"]["content"]["state_sha256"] = target[0]
     state["working"]["content"]["checkpoint_sha256"] = target[1]
     rehash_working(state["working"])
     with pytest.raises(ValueError, match="producer"):
-        NativeMind.from_state(life.mind.codec, state, candidate_codec=prepared[4])
+        restore_visual_mind(life.mind.perception.codec, state, candidate_codec=prepared[4])
 
 
 def test_original_fallback_preserves_candidate_records_and_matched_cursor(prepared, tmp_path):
@@ -208,17 +219,20 @@ def test_original_fallback_preserves_candidate_records_and_matched_cursor(prepar
     life.mind.release()
     life.mind.observe(picture(5))
     life.intake = None
-    before = content_digest(life.mind.memory.episodes)
+    before = content_digest(life.mind.perception.history.episodes)
     work = content_digest(life.mind.working.content.state())
     life.select_acquisition("original")
     restored, cursor, _ = persistence.load(home)
-    assert cursor is None and restored.active_acquisition == "original"
-    assert restored.acquisition_codec.identity == prepared[1].identity
-    assert content_digest(restored.memory.episodes) == before
+    assert cursor is None and restored.perception.active_acquisition == "original"
+    assert restored.perception.acquisition_codec.identity == prepared[1].perception.identity
+    assert content_digest(restored.perception.history.episodes) == before
     assert content_digest(restored.working.content.state()) == work
-    assert torch.equal(restored.render_working(), life.mind.render_working())
+    assert torch.equal(restored.perception.render_working(), life.mind.perception.render_working())
     restored.observe(picture(6))
-    assert restored.memory.episodes[-1]["checkpoint_sha256"] == prepared[1].identity[1]
+    assert (
+        restored.perception.history.episodes[-1]["checkpoint_sha256"]
+        == prepared[1].perception.identity[1]
+    )
 
 
 @pytest.mark.parametrize("damage", ["checkpoint", "manifest_pair", "third_version"])
@@ -239,7 +253,7 @@ def test_changed_or_missing_trial_dependencies_are_refused(prepared, tmp_path, d
             persistence.fork_codec_trial(
                 home, tmp_path / "third", prepared[3], prepared[4].identity[1], prepared[-1]
             )
-    assert life.mind.active_acquisition == "candidate"
+    assert life.mind.perception.active_acquisition == "candidate"
 
 
 def test_unknown_producer_and_single_codec_loader_reject_mixed_state(prepared, tmp_path):
@@ -247,17 +261,17 @@ def test_unknown_producer_and_single_codec_loader_reject_mixed_state(prepared, t
     life.mind.observe(picture(7))
     state = life.mind.state()
     with pytest.raises(ValueError):
-        NativeMind.from_state(prepared[1].codec, state)
-    state["memory"]["episodes"][-1]["checkpoint_sha256"] = "f" * 64
+        restore_visual_mind(prepared[1].perception.codec, state)
+    corrupt_producer(state, -1, "f" * 64)
     with pytest.raises(ValueError):
-        NativeMind.from_state(prepared[1].codec, state, candidate_codec=prepared[4])
+        restore_visual_mind(prepared[1].perception.codec, state, candidate_codec=prepared[4])
 
 
 @pytest.mark.parametrize("damage", ["producer", "manifest", "active"])
 def test_unsupported_trial_namespace_never_silently_loads_older_snapshot(
     prepared, tmp_path, damage
 ):
-    from cliste.native.versions import UnsupportedCodecTrial
+    from cliste.codecs.codec_versions import UnsupportedCodecTrial
 
     home, life = fork(prepared, tmp_path)
     life.mind.observe(picture(7))
@@ -266,7 +280,7 @@ def test_unsupported_trial_namespace_never_silently_loads_older_snapshot(
     directory = home / "snapshots" / name
     state = torch.load(directory / "state.pt", weights_only=True)
     if damage == "producer":
-        state["memory"]["episodes"][-1]["checkpoint_sha256"] = "f" * 64
+        corrupt_producer(state, -1, "f" * 64)
     elif damage == "manifest":
         state["codec_trial"]["manifest"]["protocol_sha256"] = "f" * 64
     else:
@@ -299,7 +313,7 @@ def test_corrupt_latest_restores_prior_active_selection_with_cursor(prepared, tm
     with pytest.warns(UserWarning, match="unreadable"):
         restored, cursor, name = persistence.load(home)
     assert name == old_name and cursor == life.intake
-    assert restored.active_acquisition == "original"
+    assert restored.perception.active_acquisition == "original"
     assert content_digest(restored.state()) == old_state
 
 
@@ -379,7 +393,7 @@ def test_generic_fork_of_trial_keeps_exact_two_checkpoint_dependencies(prepared,
 
 
 def test_cli_trial_fork_switch_and_status(prepared, tmp_path, capsys):
-    from cliste.native.cli import main
+    from cliste.life.visual.cli import main
 
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps(prepared[-1]))

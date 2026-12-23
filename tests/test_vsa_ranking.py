@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from cliste.core.vsa import AMBIGUOUS, cleanup
-from cliste.native.patterns import PatternBank, VocabularyConfig
-from cliste.native.region_search import scan, scan_vector
+from cliste.core.patterns import PatternBank, VocabularyConfig
+from cliste.life.visual.region_search import scan, scan_vector
 
 
 @pytest.mark.parametrize("bank_chunk", [1, 2, 8])

@@ -1,15 +1,15 @@
 """Temporal mechanisms, deliberately separating row handles from encounter order."""
 
-from copy import deepcopy
 import json
 
 import pytest
 import torch
 
 from cliste.core.context import Context
-from cliste.native import temporal
-from cliste.native.mind import NativeMind, NativeSpec
-from cliste.native.temporal import select_temporal
+from cliste.core import temporal
+from cliste.life.visual.perception import create_visual_mind, NativeSpec
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from cliste.core.temporal import select_temporal
 import native_fixtures
 from native_fixtures import assert_state, picture
 
@@ -168,7 +168,7 @@ def test_invalid_search_contract_rejected(arguments):
 
 @pytest.fixture
 def life(codec):
-    mind = NativeMind(codec, max_patterns=8)
+    mind = create_visual_mind(codec, max_patterns=8)
     for index, interval in enumerate([7, 17, 31, 97, 13]):
         if index == 3:
             mind.advance(61)
@@ -185,20 +185,20 @@ def without_work(state):
 def test_native_step_changes_only_work_and_does_not_encode_or_export(life, monkeypatch):
     before = life.state()
     original_state = life.state
-    old_pointers = [r["packed"].data_ptr() for r in life.memory.episodes]
+    history_view = life.memory.read_view()
 
     def forbidden(*args, **kwargs):
         raise AssertionError("temporal use must not encode, acquire or export the whole state")
 
-    monkeypatch.setattr(life.codec, "features", forbidden)
-    monkeypatch.setattr(life.codec, "regions", forbidden)
-    monkeypatch.setattr(life.bank, "admit_region", forbidden)
+    monkeypatch.setattr(life.perception.codec, "features", forbidden)
+    monkeypatch.setattr(life.perception.codec, "regions", forbidden)
+    monkeypatch.setattr(life.perception.bank, "admit_ordered", forbidden)
     monkeypatch.setattr(life, "state", forbidden)
     result = life.temporal_neighbor(1, horizon_ticks=300)
     assert result["episode"] == 3 and result["delta_ticks"] == 158
     assert life.working_origin == "recalled" and life.working_held
     assert_state(without_work(before), without_work(original_state()))
-    assert old_pointers == [r["packed"].data_ptr() for r in life.memory.episodes]
+    assert life.memory.read_view() is history_view
 
 
 def test_failed_selections_preserve_exact_working_object(life):
@@ -215,7 +215,7 @@ def test_accepted_candidate_materialization_failure_preserves_work(life, monkeyp
     def fail(*args, **kwargs):
         raise RuntimeError("readback allocation failed")
 
-    monkeypatch.setattr(life, "_working", fail)
+    monkeypatch.setattr(life, "_working_at", fail)
     with pytest.raises(RuntimeError, match="allocation"):
         life.temporal_neighbor(1, horizon_ticks=300)
     assert life.working is working
@@ -233,11 +233,11 @@ def test_now_start_includes_latest_then_replay_steps_strictly(life):
 
 def test_replay_split_save_load_uses_work_as_durable_cursor_and_then_acquires(life, codec):
     before = life.state()
-    full = NativeMind.from_state(codec, before)
-    split = NativeMind.from_state(codec, before)
+    full = restore_visual_mind(codec, before)
+    split = restore_visual_mind(codec, before)
     full.replay(2, 1, horizon_ticks=300)
     split.replay(1, 1, horizon_ticks=300)
-    split = NativeMind.from_state(codec, split.state())
+    split = restore_visual_mind(codec, split.state())
     split.replay(1, 1, horizon_ticks=300)
     assert_state(full.state(), split.state())
     assert full.working.episode == 4 and full.size == 5
@@ -259,43 +259,51 @@ def test_replay_reports_boundary_and_exact_work_budget(life):
 
 def test_row_permutation_preserves_content_sequence_and_context_swap_changes_it(life, codec):
     baseline = life.state()
+    records = life.perception.history.episodes
+    times = life.contexts
     reference = life.temporal_neighbor(1, horizon_ticks=300)
-    expected = deepcopy(life.working.content.state())
+    expected = life.working.content.state()
     order = [4, 2, 0, 3, 1]
-    permuted = deepcopy(baseline)
-    permuted["memory"]["episodes"] = [baseline["memory"]["episodes"][i] for i in order]
-    permuted["contexts"] = baseline["contexts"][order].clone()
-    permuted["working"]["episode"] = order.index(2)
-    shuffled = NativeMind.from_state(codec, permuted)
+    shuffled = restore_visual_mind(codec, baseline)
+    native_fixtures.install_visual_records(
+        shuffled, [records[i] for i in order], times=times[order]
+    )
+    shuffled.recall_episode(order.index(2))
     result = shuffled.temporal_neighbor(1, horizon_ticks=300)
     assert result["episode"] == order.index(3)
     assert result["delta_ticks"] == reference["delta_ticks"]
     assert_state(shuffled.working.content.state(), expected)
     # A counterfactual association: no content or anchor is changed.
-    swapped = deepcopy(baseline)
-    swapped["contexts"][[3, 4]] = swapped["contexts"][[4, 3]]
-    changed = NativeMind.from_state(codec, swapped)
+    changed = restore_visual_mind(codec, baseline)
+    swapped = times.clone()
+    swapped[[3, 4]] = swapped[[4, 3]]
+    native_fixtures.install_visual_records(changed, records, times=swapped)
+    changed.recall_episode(2)
     result = changed.temporal_neighbor(1, horizon_ticks=300)
     assert result["episode"] == 4
     assert result["delta_ticks"] == reference["delta_ticks"]
     assert_state(
         changed.working.content.state(),
-        changed.memory.dense_percept(changed.memory.episodes[4]).state(),
+        changed.perception.history.dense_percept_at(4).state(),
     )
     assert not torch.equal(changed.working.content.raw, life.working.content.raw)
 
 
 def test_empty_missing_work_and_invalid_replay_contract(codec):
-    mind = NativeMind(codec, max_patterns=8)
+    mind = create_visual_mind(codec, max_patterns=8)
     assert mind.temporal_neighbor()["status"] == "missing_working"
     assert mind.temporal_neighbor(-1, reference="now")["status"] == "empty"
-    for kwargs in ({"steps": 0}, {"steps": True}, {"steps": 1, "reference": "file_time"}):
+    for kwargs in (
+        {"steps": 0},
+        {"steps": True},
+        {"steps": 1, "reference": "file_time"},
+    ):
         with pytest.raises(ValueError):
             mind.replay(**kwargs)
 
 
 def test_native_ambiguity_preserves_held_work(codec):
-    mind = NativeMind(codec, max_patterns=8)
+    mind = create_visual_mind(codec, max_patterns=8)
     mind.observe(picture(64, 64, 1), ticks=7)
     mind.observe(picture(64, 64, 2), ticks=11)
     mind.observe(picture(64, 64, 3), ticks=0)

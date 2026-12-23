@@ -5,11 +5,12 @@ import json
 import pytest
 import torch
 
-from cliste.native.cued_edit import propose_cued_edit
+from cliste.life.visual.cued_edit import propose_cued_edit
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.transfer import (
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from native_fixtures import replace_visual_record
+from cliste.life.visual.transfer import (
     ARMS,
     install_transfer,
     propose_transfer,
@@ -84,9 +85,13 @@ def test_two_scene_probes_and_single_binding_match_independent_arithmetic(
     assert value["status"] == "ready" and tuple(value["arms"]) == ARMS
     assert value["source"]["slot"] == value["destination"]["slot"] == 18
     assert content_digest(mind.state()) == before
-    codes = mind.codec.model._net.codes().to(torch.complex128)
+    codes = mind.perception.codec.model._net.codes().to(torch.complex128)
     mean = tool.correction_mean
-    source = mind.memory.dense_percept(mind.memory.episodes[0]).raw[0].to(torch.complex128)
+    source = (
+        mind.perception.history.dense_percept(mind.perception.history.episodes[0])
+        .raw[0]
+        .to(torch.complex128)
+    )
     destination = value["original"].raw[0].to(torch.complex128)
     left = mean + (source - mean * codes.sum(0)) * codes[18].conj()
     right = mean + (destination - mean * codes.sum(0)) * codes[18].conj()
@@ -122,27 +127,27 @@ def test_within_scene_same_role_copy_is_exact_noop(monkeypatch, mind, tmp_path):
 @pytest.mark.parametrize("arm", ARMS)
 def test_each_arm_installs_saves_reloads_and_undoes_real_work(monkeypatch, mind, tmp_path, arm):
     value, _ = proposed(monkeypatch, mind, tmp_path)
-    memory = content_digest(mind.memory.state())
+    memory = content_digest(mind.perception.history.state())
     receipt = install_transfer(mind, value, arm)
     assert receipt["installed"] and mind.working.episode == 1
     assert content_digest(mind.working.content.state()) == content_digest(
         value["arms"][arm]["content"].state()
     )
-    expected_render = mind.render_working()
+    expected_render = mind.perception.render_working()
     saved = tmp_path / "transferred-work.pt"
     torch.save(mind.state(), saved)
-    restored = NativeMind.from_state(mind.codec, torch.load(saved, weights_only=True))
-    assert torch.equal(expected_render, restored.render_working())
+    restored = restore_visual_mind(mind.perception.codec, torch.load(saved, weights_only=True))
+    assert torch.equal(expected_render, restored.perception.render_working())
     if arm == "unchanged":
         assert restored.working_origin == "recalled" and not restored.working.history
     else:
         assert restored.working_origin == "constructed" and restored.working_held
         assert restored.working.provenance["sources"] == [0, 1]
-        restored.undo_working()
+        restored.perception.undo_working()
         assert content_digest(restored.working.content.state()) == content_digest(
             value["original"].state()
         )
-    assert content_digest(restored.memory.state()) == memory
+    assert content_digest(restored.perception.history.state()) == memory
 
 
 @pytest.mark.parametrize(
@@ -166,7 +171,7 @@ def test_refusal_and_unsupported_geometry_emit_nothing(monkeypatch, mind, tmp_pa
 
 def test_changed_inputs_bank_weights_and_foreign_owner_are_rejected(monkeypatch, mind, tmp_path):
     source, destination, tool = operands(monkeypatch, mind, tmp_path)
-    other = NativeMind.from_state(mind.codec, mind.state())
+    other = restore_visual_mind(mind.perception.codec, mind.state())
     with pytest.raises(ValueError, match="another mind"):
         propose_transfer(other, source, destination, readout=tool)
     source["memory_slots"][0] += 1
@@ -178,7 +183,7 @@ def test_changed_inputs_bank_weights_and_foreign_owner_are_rejected(monkeypatch,
     with pytest.raises(ValueError, match="readout changed"):
         install_transfer(mind, value)
     value, _ = proposed(monkeypatch, mind, tmp_path)
-    mind.bank.vectors[0, 0] += 1
+    mind.perception.bank.vectors[0, 0] += 1
     with pytest.raises(ValueError, match="changed"):
         install_transfer(mind, value)
 
@@ -200,7 +205,7 @@ def test_saved_corruption_is_rejected_even_with_rehashed_journal(
     elif damage in {"source", "destination"}:
         operation[damage]["slot"] += 1
     elif damage == "handles":
-        operation["handles"][0] = (operation["handles"][0] + 1) % mind.bank.n
+        operation["handles"][0] = (operation["handles"][0] + 1) % mind.perception.bank.n
     elif damage == "nonfinite":
         operation["difference"][0] = complex(float("nan"), 0)
         operation["difference_sha256"] = content_digest(operation["difference"])
@@ -208,7 +213,7 @@ def test_saved_corruption_is_rejected_even_with_rehashed_journal(
         work["content"]["overview"][0] += 1
     rehash_working(work)
     with pytest.raises(ValueError):
-        NativeMind.from_state(mind.codec, state)
+        restore_visual_mind(mind.perception.codec, state)
 
 
 def test_install_history_failure_and_changed_source_leave_work_untouched(
@@ -219,7 +224,9 @@ def test_install_history_failure_and_changed_source_leave_work_untouched(
     with pytest.raises(ValueError, match="byte cap"):
         install_transfer(mind, value, max_history_bytes=1)
     assert content_digest(mind.state()) == before
-    mind.memory.episodes[0]["scales"].mul_(0.9)
+    record = mind.perception.history.record_at(0)
+    record["scales"].mul_(0.9)
+    replace_visual_record(mind, 0, record)
     before = content_digest(mind.state())
     with pytest.raises(ValueError, match="retained source changed"):
         install_transfer(mind, value)

@@ -5,11 +5,12 @@ import math
 import torch
 
 from cliste.core.vsa import bind, bundle, cleanup, coordinate_key, qualify, unbind, unqualify
-from cliste.core.similarity import cosine, unit
+from cliste.core.similarity import unit
 
 STATE_FLOOR = 0.80
 ACTION_FLOOR = 0.98
 EFFECT_FLOOR = 0.97
+_SCORE_ELEMENTS = 2**20
 
 
 class TrackPairs:
@@ -62,9 +63,27 @@ class TrackPairs:
         effect = unbind(self.translation(after), self.translation(before))
         return self.with_effect(self.pair(state, self.action(tracks)), effect), effect
 
+    def _slot_scores(self, records, slot, cues):
+        """Use one precise per-pair reduction, independent of matrix chunk dimensions."""
+        active = self.slots == slot
+        queries = unit(self._term(slot, cues)[:, active].to(torch.complex128), eps=1e-12)
+        bank = unit(records[:, active].to(torch.complex128), eps=1e-12)
+        scores = torch.empty((len(queries), len(bank)), dtype=torch.float64, device=bank.device)
+        pair_limit = max(1, _SCORE_ELEMENTS // max(1, bank.shape[-1]))
+        bank_chunk = min(256, pair_limit)
+        for start in range(0, len(bank), bank_chunk):
+            candidates = bank[start : start + bank_chunk]
+            query_chunk = max(1, pair_limit // len(candidates))
+            for offset in range(0, len(queries), query_chunk):
+                query = queries[offset : offset + query_chunk]
+                products = (query[:, None] * candidates[None].conj()).real
+                scores[offset : offset + len(query), start : start + len(candidates)] = (
+                    products.sum(-1).clamp(-1, 1)
+                )
+        return scores
+
     def _slot_matches(self, records, slot, cues, floor):
-        scores = cosine(self._term(slot, cues), records * (self.slots == slot))
-        return scores >= floor
+        return self._slot_scores(records, slot, cues) >= floor
 
     def matches(
         self,
@@ -133,7 +152,7 @@ class TrackPairs:
         valid = read.accepted.all(-1)
         if not valid.any():
             return None
-        scores = cosine(self._term(2, effect)[None], candidates * (self.slots == 2))[0]
+        scores = self._slot_scores(candidates, 2, effect[None])[0]
         best = int(scores.masked_fill(~valid, -math.inf).argmax())
         return dict(
             occurrence=int(indices[best]),

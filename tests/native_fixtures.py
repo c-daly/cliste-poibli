@@ -6,6 +6,9 @@ import torch
 from cliste.codecs.perception import configure_perceptual_execution
 from cliste.codecs.vision import NativeModel, _NativeNet
 from cliste.codecs.features import FeatureCodec
+from cliste.core.memory import Memory
+from cliste.life.visual.history import NativeHistoryStore, iter_packed_encounters
+from cliste.codecs.visual_storage import PackedArchive, PackedPerceptCodec
 from perception_reference import checkpoint_state
 
 
@@ -66,3 +69,33 @@ def assert_state(left, right):
             assert_state(a, b)
     else:
         assert left == right
+
+
+def install_visual_records(mind, records, *, times=None, clock=None):
+    """Construct a fresh controlled history from supplied packed fixture records.
+
+    The live common memory exposes immutable retained content. Numerical
+    controls that used to rewrite a mutable legacy record instead enroll the
+    intended complete set of actual encoded encounters before a query. This
+    also makes an explicit different history owner available to stale-view tests.
+    """
+    visual = mind.perception
+    packer = PackedPerceptCodec(
+        visual.codec, 8, allowed_identities=visual.history.allowed_identities
+    )
+    archive = PackedArchive.from_records(packer, records)
+    times = mind.contexts if times is None else times
+    clock = mind.context.state()["vector"] if clock is None else clock
+    history = Memory.from_history(mind.givens, clock, iter_packed_encounters(archive, times))
+    if mind.device.type != "cpu":
+        history = Memory.from_state(history.state(), device=mind.device)
+    mind.memory = history
+    visual.history = NativeHistoryStore(
+        visual.codec, history, allowed_identities=packer.allowed_identities
+    )
+
+
+def replace_visual_record(mind, index, record):
+    records = mind.perception.history.episodes
+    records[index] = record
+    install_visual_records(mind, records)

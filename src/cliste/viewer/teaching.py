@@ -18,14 +18,14 @@ from cliste.codecs.perception import configure_perceptual_execution
 from cliste.life.lock import home_lock
 from cliste.codecs.vision import NativeModel
 from cliste.codecs.features import FeatureCodec
-from cliste.native.teaching_workspace import MAX_IMAGE_BYTES, TeachingWorkspace
+from cliste.life.teaching_workspace import MAX_IMAGE_BYTES, TeachingWorkspace
 
 STATIC = Path(__file__).parent / "static"
 MAX_REQUEST_BYTES = 12 * 1024**2
 
 
 def create_app(workspace, *, allowed_hosts=None):
-    from cliste.native.teaching_imports import TeachingImports
+    from cliste.life.teaching_imports import TeachingImports
 
     imports = TeachingImports(workspace)
     app = FastAPI(
@@ -345,7 +345,7 @@ def main(argv=None):
     record["bytes"] = Path(record["path"]).stat().st_size
     reader = None
     if args.reader:
-        from cliste.native.reading import LineReader
+        from cliste.codecs.visual_reading import LineReader
 
         reader = LineReader.load(
             args.reader,

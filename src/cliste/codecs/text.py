@@ -29,7 +29,7 @@ class SequenceCodebook:
     pointer. Cleanup discovers that end without receiving an answer length.
     """
 
-    def __init__(self, alphabet: str = ALPHABET, dim: int = 16384, seed: int = CODEBOOK_SEED):
+    def __init__(self, alphabet: str = ALPHABET, dim: int = Givens.dim, seed: int = CODEBOOK_SEED):
         self.alphabet = _alphabet(alphabet)
         if type(dim) is not int or dim < 64 or type(seed) is not int:
             raise ValueError("codebook requires dimension at least 64 and an integer seed")

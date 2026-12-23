@@ -6,8 +6,9 @@ import threading
 
 import pytest
 
-from cliste.native import media_sources, teaching_imports
-from cliste.native.teaching_imports import TeachingImports
+from cliste.life import media_sources
+from cliste.life import teaching_imports
+from cliste.life.teaching_imports import TeachingImports
 
 
 class Workspace:

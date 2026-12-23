@@ -40,8 +40,13 @@ _MEMO = 2**26  # complex elements of unit contexts a replay keeps (512 MB); beyo
 def now_logits(mind: Mind, gamma: float | None = None, now_from: int | None = None) -> torch.Tensor:
     """(N,) gamma x each moment's context's similarity to Cliste's current context on the "now"
     bands."""
+    return _now_logits(mind, mind.episodes._contexts, gamma, now_from)
+
+
+def _now_logits(
+    mind: Mind, times: torch.Tensor, gamma: float | None = None, now_from: int | None = None
+) -> torch.Tensor:
     g, ctx = mind.givens, mind.context
-    times = mind.episodes._contexts
     gamma = g.now_gamma if gamma is None else gamma
     dims = ctx.now_dims if now_from is None else ctx.taus >= now_from
     if gamma == 0 or not bool(dims.any()) or len(times) == 0:
@@ -55,14 +60,14 @@ def settle(
     """The context of the last cue item, (B, time_dim). items[j] is (B, D): the content of cue
     item j; back gives the ticks from each item to the last ((k,) for all cues, or (B, k))."""
     g, ctx = mind.givens, mind.context
-    bank, times = mind.episodes._content, mind.episodes._contexts
+    bank, times = mind.episodes._trace_rows()
     if len(bank) == 0:
         raise NothingToRecall("Cliste has no memories yet")
     b = items[0].shape[0]
     back_t = torch.as_tensor(back, dtype=torch.long)
     if back_t.dim() == 1:
         back_t = back_t[None].expand(b, -1)
-    prior = now_logits(mind) if now else torch.zeros(len(bank), device=mind.device)
+    prior = _now_logits(mind, times) if now else torch.zeros(len(bank), device=mind.device)
     items = [it.to(mind.device) for it in items]
     find = [g.find_sharpness * cos(it, bank) + prior[None] for it in items]
     ahead = [ctx.ahead(back_t[:, j]) for j in range(len(items))]

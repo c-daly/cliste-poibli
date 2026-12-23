@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from cliste.native import perceptual_snapshot
+from cliste.life import fixed_frame_snapshot as perceptual_snapshot
 from cliste.core.intake import IntakeCursor
-from cliste.native.perceptual import PerceptualMind
+from cliste.core.mind import Mind
+from cliste.life.fixed_frame import fixed_frame
 from cliste.life.media import image_tensor, write_image
 from cliste.observer.log import record_saved
 
@@ -25,7 +26,7 @@ _UNSPECIFIED = _Unspecified()
 class PerceptualLife:
     def __init__(
         self,
-        mind: PerceptualMind,
+        mind: Mind,
         home: Path | str,
         *,
         keep: int = 3,
@@ -33,6 +34,7 @@ class PerceptualLife:
     ) -> None:
         if keep < 1:
             raise ValueError("keep must be at least 1")
+        fixed_frame(mind)
         self.mind = mind
         self.home = Path(home)
         self.keep = keep
@@ -56,6 +58,7 @@ class PerceptualLife:
         source = Path(source)
         data = source.read_bytes()
         image = image_tensor(data).to(self.mind.device)
+        elapsed = fixed_frame(self.mind).spec.photo_ticks if ticks is None else ticks
         episode = self.mind.observe(image, ticks=ticks)
         name = self._save()
         record_saved(
@@ -65,7 +68,7 @@ class PerceptualLife:
             episode=episode,
             source=str(source.resolve()),
             source_sha256=hashlib.sha256(data).hexdigest(),
-            ticks=self.mind.spec.photo_ticks if ticks is None else ticks,
+            ticks=elapsed,
         )
         return episode
 
@@ -84,4 +87,4 @@ class PerceptualLife:
         output = Path(out).resolve()
         if output.is_relative_to(self.home.resolve()):
             raise ValueError("render output must be outside the life home")
-        write_image(self.mind.render_working(), output)
+        write_image(fixed_frame(self.mind).render_working(), output)

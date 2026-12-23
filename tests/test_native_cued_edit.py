@@ -5,9 +5,9 @@ import json
 import pytest
 import torch
 
-from cliste.native import cued_edit
+from cliste.life.visual import cued_edit
 from cliste.codecs.vision import NativeModel
-from cliste.native.cued_edit import (
+from cliste.life.visual.cued_edit import (
     ARMS,
     install_cued_edit,
     map_slots,
@@ -17,9 +17,10 @@ from cliste.native.cued_edit import (
 from cliste.codecs.features import FeatureCodec
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.operations import select_pairs
-from cliste.native.workspace import working_state
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from native_fixtures import replace_visual_record
+from cliste.codecs.visual_operations import select_pairs
+from cliste.life.visual.workspace import working_state
 from test_native_cooperative import prepared
 from test_native_working_operations import (  # noqa: F401
     acquire_distinct_patterns,
@@ -38,7 +39,7 @@ from test_native_working_operations import (  # noqa: F401
 def mocked_recall(
     monkeypatch, mind, *, episode=0, region=0, offset=(0, 0), phase=(0, 0), status="accepted"
 ):
-    source = mind._working(mind.memory, mind.contexts, episode, 1).content
+    source = mind._working_at(episode, 1).content
     placement = dict(
         candidate_episode=episode,
         region=region,
@@ -105,7 +106,7 @@ def test_proposal_uses_recalled_bundle_and_identical_algebra_for_all_arms(
     monkeypatch, mind, tmp_path
 ):
     mind.hold()
-    mind.begin_scene_recall()
+    mind.perception.begin_scene_recall()
     before = content_digest(mind.state())
     value, tool = proposal(monkeypatch, mind, tmp_path, offset=(-1, 1))
     assert content_digest(mind.state()) == before
@@ -113,14 +114,14 @@ def test_proposal_uses_recalled_bundle_and_identical_algebra_for_all_arms(
     assert tuple(value["arms"]) == ARMS
     raw = value["original"].raw[0:1]
     slots = torch.tensor([[11, 38]])
-    bank = mind.bank.vectors[: mind.bank.n]
-    codes = mind.codec.model._net.codes()
+    bank = mind.perception.bank.vectors[: mind.perception.bank.n]
+    codes = mind.perception.codec.model._net.codes()
     mean = bank.to(torch.complex128).mean(0)
     residual = raw.to(torch.complex128) - mean * codes.to(torch.complex128).sum(0)
     expected = residual[:, None] * codes.to(torch.complex128)[slots].conj() + mean
     expected = (expected[:, 0] - expected[:, 1]).to(torch.complex64)[0]
     assert byte_equal(value["arms"]["mean_corrected"]["difference"], expected)
-    predicted = tool.predict(raw, slots, mind.codec, bank)
+    predicted = tool.predict(raw, slots, mind.perception.codec, bank)
     assert byte_equal(value["arms"]["learned_continuous"]["difference"], predicted[0])
     handles = select_pairs(predicted, slots, codes, bank)["handles"][0]
     assert torch.equal(value["arms"]["learned_patterns"]["handles"], handles)
@@ -174,7 +175,7 @@ def test_every_arm_installs_owned_content_and_restarts_without_admission(
     monkeypatch, mind, tmp_path, arm
 ):
     value, _ = proposal(monkeypatch, mind, tmp_path)
-    memory = content_digest(mind.memory.state())
+    memory = content_digest(mind.perception.history.state())
     receipt = install_cued_edit(mind, value, arm)
     assert receipt["installed"]
     assert content_digest(mind.working.content.state()) == content_digest(
@@ -182,7 +183,7 @@ def test_every_arm_installs_owned_content_and_restarts_without_admission(
     )
     assert mind.working.episode == value["episode"]
     assert byte_equal(mind.working.context, mind.contexts[value["episode"]])
-    restored = NativeMind.from_state(mind.codec, mind.state())
+    restored = restore_visual_mind(mind.perception.codec, mind.state())
     assert content_digest(restored.working.content.state()) == content_digest(
         mind.working.content.state()
     )
@@ -190,13 +191,13 @@ def test_every_arm_installs_owned_content_and_restarts_without_admission(
         assert restored.working_origin == "recalled" and not restored.working.history
     else:
         assert restored.working_origin == "constructed" and restored.working_held
-        restored.undo_working()
+        restored.perception.undo_working()
         assert content_digest(restored.working.content.state()) == content_digest(
             value["original"].state()
         )
-    assert content_digest(mind.memory.state()) == memory
+    assert content_digest(mind.perception.history.state()) == memory
     value["arms"][arm]["content"].raw.zero_()
-    assert content_digest(restored.memory.state()) == memory
+    assert content_digest(restored.perception.history.state()) == memory
 
 
 def test_install_journal_failure_is_atomic(monkeypatch, mind, tmp_path):
@@ -218,7 +219,7 @@ def test_mutated_proposals_cannot_be_installed(monkeypatch, mind, tmp_path, dama
     if damage == "difference":
         arm["difference"].add_(1)
     elif damage == "handles":
-        arm["handles"][0] = (arm["handles"][0] + 1) % mind.bank.n
+        arm["handles"][0] = (arm["handles"][0] + 1) % mind.perception.bank.n
     elif damage == "source":
         arm["source_episode"] = 1
     elif damage == "mapping":
@@ -250,22 +251,24 @@ def test_rehashed_malformed_persistent_operations_are_rejected(monkeypatch, mind
     elif damage == "slots":
         operation["slots"][0] += 1
     elif damage == "handles":
-        operation["handles"][0] = (operation["handles"][0] + 1) % mind.bank.n
+        operation["handles"][0] = (operation["handles"][0] + 1) % mind.perception.bank.n
     elif damage == "namespace":
         operation["readout"]["codec"][0] = "f" * 64
     else:
         work["content"]["overview"][0] += 1
     rehash_working(work)
     with pytest.raises(ValueError):
-        NativeMind.from_state(mind.codec, state)
+        restore_visual_mind(mind.perception.codec, state)
 
 
 def test_proposal_owner_and_changed_source_are_checked(monkeypatch, mind, tmp_path):
     value, _ = proposal(monkeypatch, mind, tmp_path)
-    other = NativeMind.from_state(mind.codec, mind.state())
+    other = restore_visual_mind(mind.perception.codec, mind.state())
     with pytest.raises(ValueError, match="another mind"):
         install_cued_edit(other, value, "learned_continuous")
-    mind.memory.episodes[0]["scales"].mul_(0.9)
+    record = mind.perception.history.record_at(0)
+    record["scales"].mul_(0.9)
+    replace_visual_record(mind, 0, record)
     with pytest.raises(ValueError, match="no longer matches"):
         install_cued_edit(mind, value, "learned_continuous")
 
@@ -298,7 +301,7 @@ def test_cuda_proposals_restart_and_enforce_place_code_namespace(codec, tmp_path
     gpu = FeatureCodec(NativeModel.load(checkpoint, expected_sha256=checksum, device="cuda"))
     value, pixels, visible = prepared(gpu, "ordinary")
     phases = torch.rand(64, 64, generator=torch.Generator().manual_seed(13)).to("cuda") * 6.28
-    value.bank.admit_region(torch.polar(torch.ones_like(phases), phases))
+    value.perception.bank.admit_ordered(torch.polar(torch.ones_like(phases), phases))
     tool = readout_for(value, tmp_path)
     before = content_digest(value.state())
     result = propose_cued_edit(value, pixels, visible, readout=tool)
@@ -306,7 +309,7 @@ def test_cuda_proposals_restart_and_enforce_place_code_namespace(codec, tmp_path
     for arm in ARMS:
         install_cued_edit(value, result, arm)
         state = value.state()
-        restored = NativeMind.from_state(gpu, state)
+        restored = restore_visual_mind(gpu, state)
         assert content_digest(restored.working.content.state()) == content_digest(
             value.working.content.state()
         )
@@ -316,7 +319,7 @@ def test_cuda_proposals_restart_and_enforce_place_code_namespace(codec, tmp_path
             content_digest(codec.model._net.codes()) == tool.namespace["place_codes_sha256"]
         )
         if arm == "unchanged" or compatible:
-            NativeMind.from_state(codec, state)
+            restore_visual_mind(codec, state)
         else:
             with pytest.raises(ValueError, match="readout or acquired bank changed"):
-                NativeMind.from_state(codec, state)
+                restore_visual_mind(codec, state)

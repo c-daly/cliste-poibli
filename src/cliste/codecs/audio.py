@@ -12,18 +12,22 @@ import wave
 import numpy as np
 import torch
 
+from cliste.core.givens import Givens
 from cliste.core.vsa import bind, bundle, coordinate_key
 
 
 @dataclass(frozen=True)
 class AudioSpec:
-    dim: int = 16384
+    dim: int = Givens.dim
     seed: int = 2401
     sample_rate: int = 16000
     frame: int = 400
     hop: int = 160
     mels: int = 40
     samples: int = 8000
+    # Historical calibrated configuration fields remain part of encoder identity.
+    # Common Memory admission has no acoustic record cap, and direct acoustic
+    # retrieval uses the score and margin thresholds over actual raw members.
     max_records: int = 128
     score_threshold: float = 0.35
     margin_threshold: float = 0.03

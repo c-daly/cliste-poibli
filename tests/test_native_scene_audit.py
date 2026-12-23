@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cliste.native.recall_cache import RecallCache
-from cliste.native.scene import _decision, _scan_episode, aggregate_alignments, select_fields
+from cliste.life.visual.recall_cache import RecallCache
+from cliste.life.visual.scene import _decision, _scan_episode, aggregate_alignments, select_fields
 
 
 def grid(rows, columns):
@@ -176,7 +176,10 @@ def test_cached_scan_handles_more_than_two_chunks_and_a_short_final_chunk():
         torch.rand((3, dimension), generator=generator),
     )
     cache = RecallCache(count * (dimension * 8 + 4))
-    mind = SimpleNamespace(device="cpu", codec=SimpleNamespace(dim=dimension), _recall_cache=cache)
+    mind = SimpleNamespace(
+        device="cpu",
+        perception=SimpleNamespace(codec=SimpleNamespace(dim=dimension), _recall_cache=cache),
+    )
     first = _scan_episode(mind, query, query.norm(dim=1), record, "test-owned-record")
     second = _scan_episode(mind, query, query.norm(dim=1), record, "test-owned-record")
     assert torch.equal(first, second)

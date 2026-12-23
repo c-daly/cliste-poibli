@@ -11,7 +11,18 @@ import torch
 
 from cliste.core.context import Context
 from cliste.core.givens import Givens
-from cliste.native.perceptual import PerceptualMind, PerceptualSpec, origin_codes, origin_label
+from cliste.core.mind import Mind
+from cliste.core.rows import Rows
+from cliste.core.tensors import content_digest
+from cliste.core.vector_storage import VectorMember
+from cliste.life.fixed_frame import (
+    PerceptualSpec,
+    create_perceptual_mind,
+    fixed_frame,
+    origin_codes,
+    origin_label,
+    restore_perceptual_mind,
+)
 
 
 class Sensor:
@@ -31,11 +42,13 @@ class Sensor:
         return raw[:, :3].real.sigmoid().to(torch.float32)[:, :, None, None].expand(-1, -1, 64, 64)
 
 
-def mind_on(device="cpu"):
+def mind_on(device="cpu", *, blend_scale=0.0):
     sensor = Sensor(device)
     # Independent, small time and content dimensions exercise their separate contracts.
-    spec = PerceptualSpec(sensor.checkpoint_sha256, sensor.dim, time_dim=32, seed=7)
-    return PerceptualMind(sensor, spec)
+    spec = PerceptualSpec(
+        sensor.checkpoint_sha256, sensor.dim, time_dim=32, seed=7, blend_scale=blend_scale
+    )
+    return create_perceptual_mind(sensor, spec)
 
 
 def image(number=0):
@@ -43,59 +56,113 @@ def image(number=0):
 
 
 def assert_state_equal(actual, expected):
-    assert actual.keys() == expected.keys()
-    for key, value in actual.items():
-        if isinstance(value, dict):
-            assert_state_equal(value, expected[key])
-        elif isinstance(value, torch.Tensor):
-            assert value.dtype == expected[key].dtype
-            assert torch.equal(value.cpu(), expected[key].cpu()), key
-        else:
-            assert value == expected[key], key
+    assert content_digest(actual) == content_digest(expected)
+
+
+def raw_record(state, row=0):
+    history = state["memory"]["state"]
+    root = history["occurrences"][row]
+    slot = history["projections"][root]
+    assert slot in history["links"][root]
+    return history["typed"][slot]
+
+
+def rehash_history(state):
+    memory = state["memory"]
+    memory["digest"] = content_digest(memory["state"])
+
+
+def historical_state(mind):
+    work = mind.working
+    return dict(
+        content=fixed_frame(mind).raws().cpu(),
+        contexts=mind.contexts,
+        current_context=mind.context.state()["vector"],
+        working=(
+            None
+            if work is None
+            else dict(
+                content=work.content.cpu().clone(),
+                context=work.context.cpu().clone(),
+                origin=work.origin.cpu().clone(),
+                episode=work.episode,
+            )
+        ),
+    )
+
+
+def protected_bank_pointers(mind):
+    memory = mind.memory
+    return {
+        memory._storage.dense.buf.data_ptr(),
+        memory._times.buf.data_ptr(),
+    }
+
+
+def retained_raw_pointers(mind):
+    return {slot: member.value.data_ptr() for slot, member in mind.memory._storage.typed.items()}
 
 
 def test_birth_has_declared_defaults_and_empty_working_state():
-    mind = PerceptualMind.born(Sensor())
+    mind = create_perceptual_mind(Sensor())
+    component = fixed_frame(mind)
+    assert type(mind) is Mind
     assert mind.size == 0 and mind.working is None and mind.working_origin is None
-    assert mind.content.rows.shape == (0, 17)
-    assert mind.content.rows.dtype == torch.complex128
-    assert mind.contexts.rows.shape == (0, 2048)
-    assert mind.contexts.rows.dtype == torch.complex64
+    assert component.raws().shape == (0, 17)
+    assert component.raws().dtype == torch.complex128
+    assert mind.contexts.shape == (0, 2048)
+    assert mind.contexts.dtype == torch.complex64
     assert mind.context.state()["vector"].dtype == torch.complex128
-    assert mind.spec.tick_ms == 10 and mind.spec.photo_ticks == 200
+    assert component.spec.tick_ms == 10 and component.spec.photo_ticks == 200
+    assert component.spec.blend_scale == 0.0
     with pytest.raises(ValueError, match="no working content"):
-        mind.render_working()
-    with pytest.raises(ValueError, match="no episode 0"):
+        component.render_working()
+    with pytest.raises(ValueError, match="episode"):
         mind.recall_episode(0)
 
 
 def test_observation_preserves_tick_attach_blend_order_and_raw_magnitude():
-    mind = mind_on()
-    reference = Context(Givens(seed=7, dim=17, time_dim=32, bands=mind.spec.bands), mind.device)
+    mind = mind_on(blend_scale=1.0)
+    component = fixed_frame(mind)
+    reference = Context(
+        Givens(seed=7, dim=17, time_dim=32, bands=component.spec.bands, blend_scale=1.0),
+        mind.device,
+    )
     incoming = image()
     raw = Sensor().encode_raw(incoming[None])[0]
     reference.tick(23)
     encounter = reference.vector
     reference.blend(raw)
     assert mind.observe(incoming, ticks=23) == 0
-    assert torch.equal(mind.content.rows[0], raw)
+    whole = mind.memory.whole_at(0)
+    (member,) = mind.memory.members(whole)
+    assert isinstance(member, VectorMember)
+    assert member.representation == component.representation
+    assert member.producer == (component.spec.model_sha256,)
+    assert member.value.dtype == torch.complex128 and torch.equal(member.value, raw)
+    assert torch.equal(component.raw_at(0), raw)
+    assert torch.equal(mind.memory.projection_at(0), raw)
     assert not torch.allclose(raw.abs(), torch.ones_like(raw.abs()))
-    assert torch.equal(mind.contexts.rows[0], encounter)
+    assert torch.equal(mind.time_at(0), encounter)
     assert torch.equal(mind.context.state()["vector"], reference.state()["vector"])
     assert not torch.equal(mind.context.vector, encounter)
     assert mind.working.episode == 0 and mind.working_origin == "observed"
     assert torch.equal(mind.working.origin, mind.origin_codes[0])
-    assert mind.working.content.data_ptr() != mind.content.rows[0].data_ptr()
-    assert mind.working.context.data_ptr() != mind.contexts.rows[0].data_ptr()
+    member.value.zero_()
+    mind.contexts.zero_()
+    assert torch.equal(mind.working.content, raw)
+    assert torch.equal(mind.working.context, encounter)
+    assert torch.equal(component.raw_at(0), raw)
     before = mind.context.state()["vector"]
     mind.observe(image(1), ticks=0)
-    assert torch.equal(mind.contexts.rows[1], before.to(torch.complex64))
+    assert torch.equal(mind.time_at(1), before.to(torch.complex64))
 
 
 def test_recall_only_changes_working_state_and_render_reads_only_working():
     mind = mind_on()
+    component = fixed_frame(mind)
     mind.observe(image(0))
-    first_readout = mind.render_working().clone()
+    first_readout = component.render_working().clone()
     mind.observe(image(1))
     before = mind.state()
     mind.recall_episode(0)
@@ -105,11 +172,13 @@ def test_recall_only_changes_working_state_and_render_reads_only_working():
         {k: v for k, v in before.items() if k != "working"},
     )
     assert mind.working_origin == "recalled" and mind.working.episode == 0
-    assert torch.equal(mind.render_working(), first_readout)
+    assert torch.equal(component.render_working(), first_readout)
     assert_state_equal(mind.state(), after)
-    # Changing storage after recall cannot change the independently copied working image.
-    mind.content.rows[0].zero_()
-    assert torch.equal(mind.render_working(), first_readout)
+    # Detached raw exports cannot change the retained or selected image.
+    component.raw_at(0).zero_()
+    component.raws().zero_()
+    assert torch.equal(component.render_working(), first_readout)
+    assert_state_equal(mind.state(), after)
 
 
 def test_continuation_is_exact_after_state_restore_and_preserves_old_rows():
@@ -118,29 +187,50 @@ def test_continuation_is_exact_after_state_restore_and_preserves_old_rows():
         continued.observe(image(i), ticks=i * 103)
     continued.recall_episode(0)
     saved = continued.state()
-    resumed = PerceptualMind.from_state(Sensor(), continued.spec, saved)
+    raw, contexts = fixed_frame(continued).raws(), continued.contexts
+    resumed = restore_perceptual_mind(Sensor(), fixed_frame(continued).spec, saved)
     assert_state_equal(resumed.state(), saved)
     assert resumed.working_origin == "recalled"
     for i in range(3, 6):
         continued.observe(image(i), ticks=i * 103)
         resumed.observe(image(i), ticks=i * 103)
     assert_state_equal(resumed.state(), continued.state())
-    assert torch.equal(resumed.content.rows[:3], saved["content"])
-    assert torch.equal(resumed.contexts.rows[:3], saved["contexts"])
+    assert torch.equal(fixed_frame(resumed).raws()[:3], raw)
+    assert torch.equal(resumed.contexts[:3], contexts)
 
 
 def test_state_is_compact_detached_and_not_an_alias_of_the_mind():
     mind = mind_on()
     mind.observe(image())
     state = mind.state()
-    assert set(state) == {"content", "contexts", "current_context", "working"}
-    assert set(state["working"]) == {"content", "context", "origin", "episode"}
-    for tensor in (state["content"], state["contexts"], *list(state["working"].values())[:3]):
+    assert set(state) == {"schema", "kind", "spec", "memory", "working", "working_held"}
+    assert state["kind"] == "cliste-fixed-frame" and state["schema"] == 1
+    assert set(state["working"]) == {
+        "content",
+        "context",
+        "origin",
+        "episode",
+        "provenance",
+        "history",
+    }
+    history = state["memory"]["state"]
+    raw = raw_record(state)["value"]
+    assert raw.dtype == torch.complex128 and raw.shape == (17,)
+    assert history["times"].shape == (1, 32)
+    assert len(history["typed"]) == len(history["vectors"]) == 1
+    for tensor in (
+        raw,
+        history["times"],
+        history["vectors"],
+        state["working"]["content"],
+        state["working"]["context"],
+        state["working"]["origin"],
+    ):
         assert tensor.device.type == "cpu" and not tensor.requires_grad
         assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
-    restored = PerceptualMind.from_state(Sensor(), mind.spec, state)
+    restored = restore_perceptual_mind(Sensor(), fixed_frame(mind).spec, state)
     before = mind.state()
-    state["content"].zero_()
+    raw.zero_()
     state["working"]["origin"].zero_()
     assert_state_equal(mind.state(), before)
     assert_state_equal(restored.state(), before)
@@ -162,7 +252,7 @@ def test_invalid_ticks_never_reach_sensor_or_change_state(ticks):
     before = mind.state()
     with pytest.raises(ValueError, match="ticks"):
         mind.observe(image(), ticks=ticks)
-    assert mind.vision.encodings == 0
+    assert fixed_frame(mind).vision.encodings == 0
     assert_state_equal(mind.state(), before)
 
 
@@ -181,66 +271,69 @@ def test_invalid_image_never_reaches_sensor_or_changes_state(invalid):
     before = mind.state()
     with pytest.raises(ValueError):
         mind.observe(invalid)
-    assert mind.vision.encodings == 0
+    assert fixed_frame(mind).vision.encodings == 0
     assert_state_equal(mind.state(), before)
 
 
 @pytest.mark.parametrize("failure", ["encoding", "bad_encoding", "reserve", "append"])
 def test_observation_failure_preserves_logical_state_even_after_partial_write(monkeypatch, failure):
     mind = mind_on()
+    component = fixed_frame(mind)
     # Fill capacity so reserve fails only after the first bank has grown.
     for i in range(64):
         mind.observe(image(i), ticks=1)
     before = mind.state()
-    encoded = mind.vision.encodings
+    encoded = component.vision.encodings
+    content_capacity = len(mind.memory._storage.dense.buf)
 
     def fail(*args, **kwargs):
         raise RuntimeError("injected failure")
 
     if failure == "encoding":
-        monkeypatch.setattr(mind.vision, "encode_raw", fail)
+        monkeypatch.setattr(component.vision, "encode_raw", fail)
     elif failure == "bad_encoding":
         monkeypatch.setattr(
-            mind.vision,
+            component.vision,
             "encode_raw",
-            lambda _: torch.zeros(1, mind.spec.dim, dtype=torch.complex64),
+            lambda _: torch.zeros(1, component.spec.dim, dtype=torch.complex64),
         )
     elif failure == "reserve":
-        monkeypatch.setattr(mind.contexts, "reserve", fail)
+        monkeypatch.setattr(mind.memory._times, "reserve", fail)
     else:
-        # Reserve first, then fail the second bank copy after content was already written.
-        mind.content.reserve(65)
-        mind.contexts.reserve(65)
-        target = mind.contexts.buf[64].data_ptr()
-        original = torch.Tensor.copy_
+        # Fail only after staging the actual time row. Membership and encoded
+        # raw state have already been prepared in the same Memory transaction.
+        original = Rows.stage
 
-        def copy_or_fail(tensor, *args, **kwargs):
-            if tensor.data_ptr() == target:
+        def stage_or_fail(column, rows, count=None):
+            result = original(column, rows, count)
+            if column.dim == component.spec.time_dim:
                 fail()
-            return original(tensor, *args, **kwargs)
+            return result
 
-        monkeypatch.setattr(torch.Tensor, "copy_", copy_or_fail)
+        monkeypatch.setattr(Rows, "stage", stage_or_fail)
     with pytest.raises((RuntimeError, ValueError)):
         mind.observe(image(100), ticks=987)
     assert_state_equal(mind.state(), before)
     if failure in ("reserve", "append"):
-        assert mind.vision.encodings == encoded + 1
-        assert len(mind.content.buf) > 64
+        assert component.vision.encodings == encoded + 1
+        assert len(mind.memory._storage.dense.buf) == content_capacity
 
 
 def test_observation_does_not_clone_the_episode_banks(monkeypatch):
     mind = mind_on()
     mind.observe(image())
-    protected = {mind.content.buf.data_ptr(), mind.contexts.buf.data_ptr()}
+    protected = protected_bank_pointers(mind)
+    prior = retained_raw_pointers(mind)
     original = torch.Tensor.clone
 
     def reject_bank_clone(tensor, *args, **kwargs):
-        assert not (tensor.ndim == 2 and tensor.data_ptr() in protected), "episode bank copied"
+        assert tensor.data_ptr() not in protected, "retained Memory bank copied"
         return original(tensor, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "clone", reject_bank_clone)
     mind.observe(image(1))
     assert mind.size == 2
+    assert all(retained_raw_pointers(mind)[slot] == pointer for slot, pointer in prior.items())
 
 
 @pytest.mark.parametrize(
@@ -265,17 +358,22 @@ def test_observation_does_not_clone_the_episode_banks(monkeypatch):
 def test_restore_rejects_corrupt_state_before_coercing_rows(case):
     mind = mind_on()
     mind.observe(image())
+    # Explicit recalled fixed-frame work requires the original complex128 raw.
+    # Generic observed projections use the common complex64 working interface.
+    mind.recall_episode(0)
     state = mind.state()
+    history = state["memory"]["state"]
+    raw = raw_record(state)
     if case == "raw_dtype":
-        state["content"] = state["content"].to(torch.complex64)
+        raw["value"] = raw["value"].to(torch.complex64)
     elif case == "context_dtype":
-        state["contexts"] = state["contexts"].to(torch.complex128)
+        history["times"] = history["times"].to(torch.complex128)
     elif case == "current_dtype":
-        state["current_context"] = state["current_context"].to(torch.complex64)
+        history["clock"] = history["clock"].to(torch.complex64)
     elif case == "wrong_shape":
-        state["content"] = state["content"][:, :-1]
+        raw["value"] = raw["value"][:-1]
     elif case == "nonfinite":
-        state["content"][0, 0] = float("nan")
+        raw["value"][0] = float("nan")
     elif case == "missing_working_field":
         del state["working"]["origin"]
     elif case == "wrong_working_dtype":
@@ -293,13 +391,80 @@ def test_restore_rejects_corrupt_state_before_coercing_rows(case):
     elif case == "unknown_field":
         state["source_path"] = "a source image cannot be retained state"
     else:
-        state["contexts"] = state["contexts"][:0]
+        history["times"] = history["times"][:0]
+    rehash_history(state)
     with pytest.raises(ValueError):
-        PerceptualMind.from_state(Sensor(), mind.spec, state)
+        restore_perceptual_mind(Sensor(), fixed_frame(mind).spec, state)
+
+
+@pytest.mark.parametrize("damage", ["raw_dtype", "clock_dtype", "working_receipt"])
+def test_legacy_raw_reader_rejects_invalid_precision_and_selected_evidence(damage):
+    mind = mind_on(blend_scale=1.0)
+    mind.observe(image(), ticks=3)
+    mind.advance(8)
+    mind.recall_episode(0)
+    old = historical_state(mind)
+    spec = fixed_frame(mind).spec
+    restored = restore_perceptual_mind(Sensor(), spec, old)
+    assert_state_equal(historical_state(restored), old)
+    if damage == "raw_dtype":
+        old["content"] = old["content"].to(torch.complex64)
+    elif damage == "clock_dtype":
+        old["current_context"] = old["current_context"].to(torch.complex64)
+    else:
+        old["working"]["content"][0] += 1
+    with pytest.raises(ValueError):
+        restore_perceptual_mind(Sensor(), spec, old)
+
+
+def test_restore_rejects_working_evidence_from_another_same_seed_life():
+    mind, other = mind_on(), mind_on()
+    mind.observe(image(1), ticks=5)
+    other.observe(image(2), ticks=5)
+    state = mind.state()
+    state["memory"] = other.memory.state()
+    with pytest.raises(ValueError, match="working"):
+        restore_perceptual_mind(Sensor(), fixed_frame(mind).spec, state)
+
+
+def test_fixed_frame_reader_refuses_another_same_spec_memory_owner():
+    mind, other = mind_on(), mind_on()
+    mind.observe(image(1))
+    other.observe(image(2))
+    component = fixed_frame(mind)
+    mind.memory = other.memory
+    with pytest.raises(ValueError, match="detached|different"):
+        component.raw_at(0)
+    with pytest.raises(ValueError, match="detached|different"):
+        mind.observe(image(3))
+    assert other.size == 1
+
+
+def test_generic_admission_of_actual_fixed_member_recovers_full_precision_by_recall():
+    mind = mind_on()
+    component = fixed_frame(mind)
+    raw = component.vision.encode_raw(image()[None])[0]
+    member = VectorMember(raw, component.representation, (component.spec.model_sha256,))
+    assert mind.admit_encoded([member], ticks=2, projection=member) == 0
+    assert component.eligible_indices() == (0,)
+    assert torch.equal(component.raw_at(0), raw)
+    assert mind.working.content.dtype == torch.complex64
+    assert torch.equal(mind.working.content, raw.to(torch.complex64))
+    with pytest.raises(ValueError, match="fixed-frame observation"):
+        component.render_working()
+    saved = mind.state()
+    restored = restore_perceptual_mind(Sensor(), component.spec, saved)
+    assert_state_equal(restored.state(), saved)
+    restored.recall_episode(0)
+    assert restored.working.content.dtype == torch.complex128
+    assert torch.equal(restored.working.content, raw)
+    assert torch.equal(
+        fixed_frame(restored).render_working(), component.vision.paint_raw(raw[None])[0]
+    )
 
 
 def test_origin_is_seeded_separately_and_label_is_derived_from_vector():
-    spec = mind_on().spec
+    spec = fixed_frame(mind_on()).spec
     codes = origin_codes(spec)
     assert codes.dtype == torch.complex64 and codes.shape == (2, 2048)
     assert torch.equal(codes, origin_codes(spec))
@@ -312,12 +477,13 @@ def test_origin_is_seeded_separately_and_label_is_derived_from_vector():
 
 def test_spec_roundtrip_and_representation_identity_checks():
     mind = mind_on()
-    assert PerceptualSpec.from_json(mind.spec.to_json()) == mind.spec
+    spec = fixed_frame(mind).spec
+    assert PerceptualSpec.from_json(spec.to_json()) == spec
     with pytest.raises(ValueError, match="different representations"):
-        PerceptualMind(Sensor(), replace(mind.spec, dim=18))
+        create_perceptual_mind(Sensor(), replace(spec, dim=18))
     with pytest.raises(ValueError, match="different representations"):
-        PerceptualMind(Sensor(), replace(mind.spec, model_sha256="b" * 64))
-    raw = json.loads(mind.spec.to_json())
+        create_perceptual_mind(Sensor(), replace(spec, model_sha256="b" * 64))
+    raw = json.loads(spec.to_json())
     raw["readout"] = "phase-before-cast"
     with pytest.raises(ValueError, match="unsupported readout"):
         PerceptualSpec.from_json(json.dumps(raw))
@@ -333,10 +499,10 @@ def test_state_continues_and_origin_roundtrips_on_cuda():
     mind.observe(image(), ticks=200)
     mind.recall_episode(0)
     state = mind.state()
-    restored = PerceptualMind.from_state(Sensor("cuda"), mind.spec, state)
+    restored = restore_perceptual_mind(Sensor("cuda"), fixed_frame(mind).spec, state)
     assert_state_equal(restored.state(), state)
     assert restored.working_origin == "recalled"
     mind.observe(image(1), ticks=357)
     restored.observe(image(1), ticks=357)
     assert_state_equal(restored.state(), mind.state())
-    assert torch.equal(restored.render_working(), mind.render_working())
+    assert torch.equal(fixed_frame(restored).render_working(), fixed_frame(mind).render_working())

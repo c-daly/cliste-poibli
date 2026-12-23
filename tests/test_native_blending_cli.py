@@ -4,8 +4,9 @@ import pytest
 import torch
 from PIL import Image
 
-from cliste.native import cli, persistence
-from cliste.native.blending import CandidateFeatures, encode_cue, query_blended
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
+from cliste.life.visual.blending import CandidateFeatures, encode_cue, query_blended
 from cliste.core.tensors import content_digest
 from cliste.core.snapshot_io import digest
 from test_native_working_operations import codec, execution, picture  # noqa: F401
@@ -22,12 +23,12 @@ def test_saved_candidates_reach_durable_query(tmp_path, codec, kind):
     visibility = torch.ones_like(pixels, dtype=torch.bool)
     mind.observe(pixels)
     persistence.save(home, mind)
-    before = content_digest(mind.memory.episodes)
+    before = content_digest(mind.memory.state())
     cue = encode_cue(mind, pixels, visibility)
-    handles, _ = mind.bank.match(cue.features)
+    handles, _ = mind.perception.bank.match(cue.features)
     chosen = (handles >= 0).nonzero().flatten()[:2]
     assert len(chosen)
-    candidates = CandidateFeatures(mind.bank, mind._codec_namespace())
+    candidates = CandidateFeatures(mind.perception.bank, mind.perception._codec_namespace())
     candidates.admit(
         cue.features[chosen],
         handles[chosen],
@@ -66,7 +67,7 @@ def test_saved_candidates_reach_durable_query(tmp_path, codec, kind):
     for key in ("episode", "candidate", "status", "matched_handles"):
         assert result[key] == expected[key]
     restored, _, _ = persistence.load(home)
-    assert content_digest(restored.memory.episodes) == before
+    assert content_digest(restored.memory.state()) == before
     assert content_digest(torch.load(saved, weights_only=True)) == content_digest(
         candidates.state()
     )

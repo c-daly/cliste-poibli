@@ -1,10 +1,15 @@
 """The installed core operates on encoded observations without any specific sensor."""
 
 from pathlib import Path
+import importlib.util
 import subprocess
 import sys
 
 import cliste.core
+
+
+def test_native_namespace_is_retired():
+    assert importlib.util.find_spec("cliste.native") is None
 
 
 def test_encoded_life_runs_without_codecs_viewer_or_research(tmp_path):

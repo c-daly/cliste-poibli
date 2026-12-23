@@ -1,11 +1,11 @@
 import torch
 
-from cliste.native.action_effects import ActionEffects
 from cliste.codecs.track_pairs import TrackPairs
+from cliste.codecs.tracks import spatial_frequencies
 
 
 def test_later_consequences_revise_support_and_missing_feedback_contributes_no_vote():
-    codec = TrackPairs(ActionEffects(()).frequencies)
+    codec = TrackPairs(spatial_frequencies())
     state = codec.state(torch.tensor([0.15, -0.38]))
     action = codec.action(torch.tensor([0.11, 0.22]))
     pair = codec.pair(state, action)
@@ -22,7 +22,7 @@ def test_later_consequences_revise_support_and_missing_feedback_contributes_no_v
 
 
 def test_displacement_selects_decoded_tracks_or_withholds_an_unsupported_action():
-    codec = TrackPairs(ActionEffects(()).frequencies)
+    codec = TrackPairs(spatial_frequencies())
     levels = torch.tensor([-0.22, -0.11, 0.0, 0.11, 0.22], dtype=torch.float64)
     state = codec.state(levels.new_tensor([0.11, 0.0]))
     goals = codec.translation(levels.new_tensor([[0.05, 0], [0.10, 0]]))

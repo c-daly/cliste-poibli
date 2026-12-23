@@ -52,7 +52,7 @@ def test_each_band_forgets_near_its_tau():
 
 
 def test_the_clock_bands_only_turn_and_the_slow_bands_also_blend():
-    c = Context(Givens(seed=3))
+    c = Context(Givens(seed=3, blend_scale=1.0))
     c.tick(37)
     before = c.vector.clone()
     content = torch.polar(torch.ones(2048), torch.rand(2048) * 2 * math.pi)
@@ -61,6 +61,17 @@ def test_the_clock_bands_only_turn_and_the_slow_bands_also_blend():
     assert not torch.allclose(c.vector[~c.clock], before[~c.clock])
     assert torch.allclose(c.vector.abs(), torch.ones(2048), atol=1e-5)
     assert bool((c.beta[c.clock] == 0).all()) and bool((c.beta[~c.clock] > 0).all())
+
+
+def test_new_clock_is_independent_of_content():
+    givens = Givens(seed=3)
+    first, second = Context(givens), Context(givens)
+    first.encounter(torch.ones(2048, dtype=torch.complex64), 37)
+    second.tick(37)
+    assert torch.equal(first.state()["vector"], second.state()["vector"])
+    first.encounter(torch.full((2048,), 1j, dtype=torch.complex64), 11)
+    second.tick(11)
+    assert torch.equal(first.state()["vector"], second.state()["vector"])
 
 
 def test_cliste_context_has_its_own_size():

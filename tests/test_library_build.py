@@ -36,7 +36,7 @@ sys.path[:0] = sys.argv[1:]
 os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 from cliste.core import Memory, Mind, sleep
 assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
-for part in ("cliste.cli", "cliste.codecs", "cliste.native", "cliste.viewer", "cliste.experiments"):
+for part in ("cliste.cli", "cliste.codecs", "cliste.life", "cliste.native", "cliste.viewer", "cliste.experiments"):
     assert importlib.util.find_spec(part) is None
 m = Memory()
 m.observe(m.future(1))

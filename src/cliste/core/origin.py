@@ -1,4 +1,4 @@
-"""Working-content provenance shared by visual lives."""
+"""Working-content origin roles shared by continuing learners."""
 
 import math
 from typing import Literal, Protocol
@@ -6,12 +6,12 @@ from typing import Literal, Protocol
 import torch
 
 
-Origin = Literal["observed", "recalled"]
+Origin = Literal["observed", "recalled", "constructed"]
 ORIGINS: tuple[Origin, Origin] = ("observed", "recalled")
 
 
 class OriginSettings(Protocol):
-    """Provenance settings for fixed-resolution and packed visual encodings."""
+    """Settings for independently generated working origin roles."""
 
     @property
     def seed(self) -> int: ...
@@ -20,12 +20,21 @@ class OriginSettings(Protocol):
     def origin_dim(self) -> int: ...
 
 
+def _codes(spec: OriginSettings, count: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(spec.seed * 1_000_003 + 29)
+    phases = torch.rand(count, spec.origin_dim, generator=generator, dtype=torch.float32)
+    phases = phases * (2 * math.pi) - math.pi
+    return torch.polar(torch.ones_like(phases), phases)
+
+
 def origin_codes(spec: OriginSettings, device: torch.device | str = "cpu") -> torch.Tensor:
     """Two innate role codes, generated independently of the temporal context."""
-    generator = torch.Generator().manual_seed(spec.seed * 1_000_003 + 29)
-    phases = torch.rand(2, spec.origin_dim, generator=generator, dtype=torch.float32)
-    phases = phases * (2 * math.pi) - math.pi
-    return torch.polar(torch.ones_like(phases), phases).to(device)
+    return _codes(spec, 2).to(device)
+
+
+def constructed_origin(spec: OriginSettings) -> torch.Tensor:
+    """Independent role for constructed work, following the two selection roles."""
+    return _codes(spec, 3)[2]
 
 
 def _tensor(value: object, shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor:

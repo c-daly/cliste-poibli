@@ -5,7 +5,7 @@ import torch
 
 from cliste import cli
 from cliste.codecs.text import read_utf8, utf8_vectors
-from cliste.native.language import tokenize_texts
+from cliste.codecs.language import tokenize_texts
 
 
 @pytest.mark.parametrize("dim", [2048, 16384])
