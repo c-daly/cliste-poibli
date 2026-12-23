@@ -15,8 +15,8 @@ DIM = 64
 TIME_DIM = 32
 
 
-def settings():
-    return Givens(seed=83, dim=DIM, time_dim=TIME_DIM, grid=2, patch=2, blend_scale=1.0)
+def settings(blend_scale=1.0):
+    return Givens(seed=83, dim=DIM, time_dim=TIME_DIM, grid=2, patch=2, blend_scale=blend_scale)
 
 
 def basis(index, width=DIM):
@@ -25,8 +25,8 @@ def basis(index, width=DIM):
     return result
 
 
-def pair():
-    return tuple(Memory._with_context(Context(settings())) for _ in range(2))
+def pair(blend_scale=1.0):
+    return tuple(Memory._with_context(Context(settings(blend_scale))) for _ in range(2))
 
 
 def assert_history(memory, expected):
@@ -55,8 +55,12 @@ def test_batch_projection_and_time_outputs_require_separate_storage():
 
 
 @pytest.mark.parametrize("return_times", [True, False])
-def test_singleton_batch_matches_direct_admission_without_fork(monkeypatch, return_times):
-    memory, serial = pair()
+@pytest.mark.parametrize("replay_out", [True, False])
+@pytest.mark.parametrize("blend_scale", [0.0, 1.0])
+def test_singleton_batch_matches_direct_admission_without_fork(
+    monkeypatch, return_times, replay_out, blend_scale
+):
+    memory, serial = pair(blend_scale)
     p, q = basis(1), basis(2)
     previous = serial.observe(p, ticks=3)
     assert byte_equal(memory.observe(p, ticks=3), previous)
@@ -70,6 +74,8 @@ def test_singleton_batch_matches_direct_admission_without_fork(monkeypatch, retu
     monkeypatch.setattr(StateStorage, "fork", forbidden)
     for parts, selected, duration in (
         (q, None, 0),
+        (torch.stack([p, q]), None, 2),
+        ([[p, q], previous], None, 3),
         ([[detail, projection], previous, q], projection, 5),
     ):
         # The caller's expected ordinal tolerates independent clock advances.
@@ -81,12 +87,18 @@ def test_singleton_batch_matches_direct_admission_without_fork(monkeypatch, retu
             memory.observe_many([parts], projections=[selected], expected_start=start - 1)
         assert memory.state()["digest"] == before
         expected = serial.observe(parts, projection=selected, ticks=duration)
+        outputs = (
+            (torch.empty(DIM, dtype=torch.complex64), torch.empty(TIME_DIM, dtype=torch.complex64))
+            if replay_out
+            else None
+        )
         result = memory.observe_many(
             [parts],
             projections=[selected],
             ticks=[duration],
             expected_start=start,
             return_times=return_times,
+            last_replay_out=outputs,
         )
         if return_times:
             wholes, times = result
@@ -97,6 +109,9 @@ def test_singleton_batch_matches_direct_admission_without_fork(monkeypatch, retu
         else:
             wholes = result
         assert len(wholes) == 1 and byte_equal(wholes[0], expected)
+        if outputs is not None:
+            assert byte_equal(outputs[0], serial.projection_at(start).to(torch.complex64))
+            assert byte_equal(outputs[1], serial.time_at(start))
         assert_history(memory, serial)
 
     assert not view.is_current(memory) and view.watermark == 1
@@ -104,11 +119,12 @@ def test_singleton_batch_matches_direct_admission_without_fork(monkeypatch, retu
     assert byte_equal(view.time_at(0), serial.time_at(0))
     assert byte_equal(view.projection_at(0), p)
     assert not len(view.lookup([detail])[0])
-    assert byte_equal(memory.projection_at(2), projection.decoded())
+    assert byte_equal(memory.projection_at(len(memory) - 1), projection.decoded())
 
 
 @pytest.mark.parametrize("failure", ["returned_time", "retained_time"])
-def test_singleton_failed_time_stage_rolls_back_and_retains_view(monkeypatch, failure):
+@pytest.mark.parametrize("replay_out", [True, False])
+def test_singleton_failed_time_stage_rolls_back_and_retains_view(monkeypatch, failure, replay_out):
     memory, serial = pair()
     # Fill both capacities so an attempted row stage must replace their buffers.
     prefix = [basis(index) for index in range(DIM)]
@@ -124,6 +140,11 @@ def test_singleton_failed_time_stage_rolls_back_and_retains_view(monkeypatch, fa
     copy = torch.Tensor.copy_
     stage = Rows.stage
     staged_times = []
+    outputs = (
+        (torch.zeros(DIM, dtype=torch.complex64), torch.zeros(TIME_DIM, dtype=torch.complex64))
+        if replay_out
+        else None
+    )
 
     def fail_copy(destination, source, *args, **kwargs):
         if destination.shape == (1, TIME_DIM):
@@ -146,7 +167,15 @@ def test_singleton_failed_time_stage_rolls_back_and_retains_view(monkeypatch, fa
         else:
             patch.setattr(Rows, "stage", fail_stage)
         with pytest.raises(RuntimeError, match="time stage failure"):
-            memory.observe_many([parts], projections=[projection], ticks=3, return_times=True)
+            memory.observe_many(
+                [parts],
+                projections=[projection],
+                ticks=3,
+                return_times=True,
+                last_replay_out=outputs,
+            )
+    if outputs is not None:
+        assert not outputs[0].any() and not outputs[1].any()
     assert len(staged_times) == 1
     assert byte_equal(staged_times[0][0], serial.time_at(64))
     assert memory.state()["digest"] == before
@@ -161,7 +190,11 @@ def test_singleton_failed_time_stage_rolls_back_and_retains_view(monkeypatch, fa
         ticks=3,
         expected_start=64,
         return_times=True,
+        last_replay_out=outputs,
     )
+    if outputs is not None:
+        assert byte_equal(outputs[0], serial.projection_at(64).to(torch.complex64))
+        assert byte_equal(outputs[1], serial.time_at(64))
     assert byte_equal(actual[0], expected)
     assert byte_equal(times[0], serial.time_at(64))
     assert_history(memory, serial)

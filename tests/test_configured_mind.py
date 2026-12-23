@@ -9,7 +9,7 @@ from cliste.core.givens import Givens
 from cliste.core.memory import Memory
 from cliste.core.mind import Mind, PreparedAdmission
 from cliste.core.tensors import byte_equal, content_digest
-from cliste.core.vector_storage import VectorMember
+from cliste.core.vector_storage import StateStorage, VectorMember
 
 
 class PerceptionProbe:
@@ -109,8 +109,13 @@ def test_configured_mind_owns_history_work_and_clock_without_patch_banks():
     assert content_digest(state["history"]) == content_digest(actual_memory.state())
 
 
-def test_encoded_intake_shares_memory_clock_and_exact_linked_projection():
+def test_encoded_intake_shares_memory_clock_and_exact_linked_projection(monkeypatch):
     mind = configured()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("single encoded intake must not fork the retained indexes")
+
+    monkeypatch.setattr(StateStorage, "fork", forbidden)
     assert mind.admit_encoded([vector(0), [vector(1), vector(2)]], ticks=3) == 0
     first = mind.memory.whole_at(0)
     assert byte_equal(mind.working.content, mind.memory.projection_at(0))

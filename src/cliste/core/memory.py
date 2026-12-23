@@ -452,8 +452,8 @@ class Memory(MemoryReader):
                 )
 
             # A single encounter already has an atomic admission path. Stage
-            # its owned CPU time output there, without copying retained metadata.
-            if count == 1 and last_replay_out is None:
+            # its time and optional replay outputs without copying retained metadata.
+            if count == 1:
                 times = (
                     torch.empty((1, self._config.time_dim), dtype=torch.complex64, device="cpu")
                     if return_times
@@ -464,6 +464,7 @@ class Memory(MemoryReader):
                     durations[0],
                     identify=True,
                     projection=projections[0],
+                    replay_out=last_replay_out,
                     time_out=times,
                 )
                 assert whole is not None
@@ -634,10 +635,10 @@ class Memory(MemoryReader):
             rows = None
             members = self._normalize_members(parts)
 
-        if replay_out is not None and (
-            identify
-            or (rows is None and projection is None)
-            or (rows is not None and len(rows) != 1)
+        if (
+            replay_out is not None
+            and not identify
+            and ((rows is None and projection is None) or (rows is not None and len(rows) != 1))
         ):
             raise ValueError("replay outputs require one replay admission with a projection")
         flat = (
@@ -650,6 +651,7 @@ class Memory(MemoryReader):
         draft = None
         selected = None
         content = None
+        replay_content = None
         if not flat:
             self._index()
             if rows is not None:
@@ -659,6 +661,10 @@ class Memory(MemoryReader):
                 projection,
                 project_ordinary=rows is None and bool(self._config.blend_scale),
             )
+            if identify and replay_out is not None:
+                # Compute the actual prospective projection from the same
+                # membership that will be published, independently of clock blending.
+                replay_content = content if content is not None else self._project_draft(draft)
 
         future = self._clock.fork()
         if self._config.blend_scale:
@@ -677,7 +683,7 @@ class Memory(MemoryReader):
             raise ValueError("invalid encounter clock state")
         if time_out is not None:
             time_out.copy_(when.detach()[None])
-        if replay_out is not None:
+        if replay_out is not None and not identify:
             # A trace can refer to an existing structural group. In that
             # case the draft's actual projection is the expanded content.
             if content is None:
@@ -694,7 +700,13 @@ class Memory(MemoryReader):
             whole = None
         else:
             assert draft is not None
-            whole = self._publish(draft, when, selected)
+            whole = self._publish(
+                draft,
+                when,
+                selected,
+                replay_out=replay_out if identify else None,
+                replay_content=replay_content,
+            )
             self._flat = None
         self._clock._commit(future)
         return whole
@@ -782,12 +794,18 @@ class Memory(MemoryReader):
         draft: MembershipAdmission,
         when: torch.Tensor,
         projection: int | None = None,
+        *,
+        replay_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        replay_content: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Publish all new membership together with one encounter and its time."""
         # Publish all columns together. A failed stage cannot change a previous row.
         n, typed = self._storage.stage(draft.added)
         t = self._times.stage(when[None], 1)
         self._finish_device_write()
+        if replay_out is not None:
+            assert replay_content is not None
+            self._stage_replay_outputs(replay_out, replay_content, when)
         self._storage.publish(n, typed, draft.slots)
         self._times.n = t
         self._rng = draft.rng

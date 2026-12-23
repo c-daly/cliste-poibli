@@ -1191,8 +1191,8 @@ def create_visual_mind(
 ) -> Mind:
     """Configure visual operations on an actual Mind and its sole Memory.
 
-    A supplied Memory must contain only encounters of this visual codec, as
-    regional visual readback currently addresses every retained occurrence.
+    A supplied Memory may contain mixed encounters. Regional visual readback
+    selects compatible visual members of that shared history.
     """
     spec = NativeSpec(
         codec.dim, seed, max_patterns, score_threshold, margin_threshold, blend_scale=blend_scale
