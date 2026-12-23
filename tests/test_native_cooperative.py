@@ -1,18 +1,21 @@
 """Connected recall routes on synthetic native fixtures, without scientific claims."""
 
-from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import json
 
 from PIL import Image
 import pytest
 import torch
 
-from cliste.native.sampling import cooperative_search
+from native_fixtures import install_visual_records, replace_visual_record
+
+from cliste.life.visual.sampling import cooperative_search
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.placement import OFFSETS
-from cliste.native.sampling import PHASES, sampling_search
+from cliste.life.visual.perception import create_visual_mind
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from cliste.life.visual.placement import OFFSETS
+from cliste.life.visual.sampling import PHASES, sampling_search
 from cliste.core.packing import quantize
 from test_native_working_operations import codec, execution, picture  # noqa: F401
 
@@ -31,15 +34,16 @@ def cue(partial=False):
 
 
 def install_vector(mind, episode, vector):
-    record = mind.memory.episodes[episode]
+    record = mind.perception.history.episodes[episode]
     record["packed"], record["scales"] = quantize(vector[None].expand(len(record["packed"]), -1), 8)
+    replace_visual_record(mind, episode, record)
 
 
 def prepared(codec, stage, *, mind=None):
     # The small fixture encoder has very similar features across phases. This
     # synthetic threshold separates an exact quantized phase vector from nearby
     # position-only vectors; no research threshold is changed.
-    mind = mind or NativeMind(codec, max_patterns=16, score_threshold=0.99997)
+    mind = mind or create_visual_mind(codec, max_patterns=16, score_threshold=0.99997)
     pixels, visible = cue(partial=stage == "placement")
     mind.observe(pixels)
     original = sampling_search(mind, pixels, visible)
@@ -66,11 +70,11 @@ def test_actual_early_stops_reuse_phase_zero_and_return_owned_state(
     codec, monkeypatch, stage, rows, scans
 ):
     mind, pixels, visible = prepared(codec, stage)
-    mind.begin_scene_recall()
-    mind.configure_recall_cache(1024**2)
-    before, last = content_digest(mind.state()), mind.last_query_vector
+    mind.perception.begin_scene_recall()
+    mind.perception.configure_recall_cache(1024**2)
+    before, last = content_digest(mind.state()), mind.perception.last_query_vector
     encode_calls, search_calls = [], []
-    features, scan = codec.features, mind._scan_query_matrix
+    features, scan = codec.features, mind.perception._scan_query_matrix
 
     def encode(images):
         encode_calls.append(len(images))
@@ -81,7 +85,7 @@ def test_actual_early_stops_reuse_phase_zero_and_return_owned_state(
         return scan(vectors, *args, **kwargs)
 
     monkeypatch.setattr(codec, "features", encode)
-    monkeypatch.setattr(mind, "_scan_query_matrix", search)
+    monkeypatch.setattr(mind.perception, "_scan_query_matrix", search)
     result = cooperative_search(mind, pixels, visible)
     expected_stages = ["ordinary", "placement", "sampling"][: len(scans)]
     assert result["mode"] == "cooperative" and result["acceptance"] == "baseline"
@@ -99,8 +103,8 @@ def test_actual_early_stops_reuse_phase_zero_and_return_owned_state(
     assert result["statistics"]["search_batches"] == len(scans)
     assert set(result["timing"]["stage_seconds"]) == set(expected_stages)
     assert all(value >= 0 for value in result["timing"]["stage_seconds"].values())
-    assert mind.recall_cache_info()["fingerprint_calls"] == 2
-    assert content_digest(mind.state()) == before and mind.last_query_vector is last
+    assert mind.perception.recall_cache_info()["fingerprint_calls"] == 2
+    assert content_digest(mind.state()) == before and mind.perception.last_query_vector is last
     response = result["responses"][0]
     assert (response.state_sha256, response.checkpoint_sha256) == codec.identity
     for name in ("raw", "overview", "dimensions"):
@@ -110,7 +114,7 @@ def test_actual_early_stops_reuse_phase_zero_and_return_owned_state(
 
 def test_position_keeps_original_partial_support_when_sampling_cannot_operate(codec):
     mind, pixels, visible = prepared(codec, "placement")
-    original = mind.query_placements(pixels[None], visible[None])[0]
+    original = mind.perception.query_placements(pixels[None], visible[None])[0]
     result = cooperative_search(mind, pixels, visible)
     assert not result["common_support"].any()
     assert result["arms"]["placement"]["support"].sum() == 1
@@ -130,8 +134,10 @@ def test_position_keeps_original_partial_support_when_sampling_cannot_operate(co
 def test_executed_stages_match_existing_standalone_paths(codec, stage, acceptance):
     mind, pixels, visible = prepared(codec, stage)
     comparison = sampling_search(mind, pixels, visible)
-    ordinary = mind.query(pixels, visible, acceptance=acceptance)
-    placement = mind.query_placements(pixels[None], visible[None], acceptances=(acceptance,))[0]
+    ordinary = mind.perception.query(pixels, visible, acceptance=acceptance)
+    placement = mind.perception.query_placements(
+        pixels[None], visible[None], acceptances=(acceptance,)
+    )[0]
     result = cooperative_search(mind, pixels, visible, acceptance=acceptance)
     expected = next(
         (
@@ -190,7 +196,7 @@ def test_first_accepted_memory_is_preserved_even_when_an_observer_wants_another(
 
 
 def test_canceled_ordinary_sum_does_not_discard_rebinding_information(codec, monkeypatch):
-    mind = NativeMind(codec, max_patterns=16, score_threshold=0.99)
+    mind = create_visual_mind(codec, max_patterns=16, score_threshold=0.99)
     pixels, visible = cue()
     mind.observe(pixels)
     codes = torch.ones((64, codec.dim), dtype=torch.complex64)
@@ -212,7 +218,7 @@ def test_canceled_ordinary_sum_does_not_discard_rebinding_information(codec, mon
 
 
 def test_each_competing_episode_uses_its_own_best_hypothesis(codec):
-    mind = NativeMind(codec, max_patterns=16, score_threshold=0.99)
+    mind = create_visual_mind(codec, max_patterns=16, score_threshold=0.99)
     pixels, visible = cue()
     mind.observe_batch([picture(1), picture(2)])
     comparison = sampling_search(mind, pixels, visible)
@@ -226,7 +232,7 @@ def test_each_competing_episode_uses_its_own_best_hypothesis(codec):
 
 
 def test_ties_keep_stage_hypothesis_region_and_episode_order(codec, monkeypatch):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe_batch([picture(1), picture(2)])
     values = torch.ones((64, codec.dim), dtype=torch.complex64)
     monkeypatch.setattr(codec.model._net, "codes", lambda: values)
@@ -260,7 +266,7 @@ def test_hidden_pixels_and_query_batch_do_not_change_decisions(codec):
 
 @pytest.mark.parametrize("kind", ["hidden", "empty", "zero"])
 def test_degenerate_inputs_are_explicit_and_preserve_work(codec, monkeypatch, kind):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     pixels, visible = cue()
     if kind != "empty":
         mind.observe(pixels)
@@ -284,12 +290,12 @@ def test_degenerate_inputs_are_explicit_and_preserve_work(codec, monkeypatch, ki
     assert content_digest(mind.state()) == before
 
 
-@pytest.mark.parametrize("mutation", ["alias", "record", "bank", "codec"])
+@pytest.mark.parametrize("mutation", ["append", "owner", "bank", "codec"])
 def test_final_guard_rejects_mutation_before_wrapper_commits(codec, monkeypatch, mutation):
     mind, pixels, visible = prepared(codec, "sampling")
     before = content_digest(mind.working.content.state())
     held = mind.working_held
-    scan = mind._scan_query_matrix
+    scan = mind.perception._scan_query_matrix
     calls = 0
 
     def changed(*args, **kwargs):
@@ -297,55 +303,84 @@ def test_final_guard_rejects_mutation_before_wrapper_commits(codec, monkeypatch,
         value = scan(*args, **kwargs)
         calls += 1
         if calls == 2:
-            if mutation == "alias":
-                alias = mind.memory.episodes[0]["packed"].numpy()
-                alias.flat[0] = int(alias.flat[0]) ^ 1
-            elif mutation == "record":
-                mind.memory.episodes[0] = deepcopy(mind.memory.episodes[0])
+            if mutation == "append":
+                mind.perception.history.append_records([mind.perception.history.record_at(0)])
+            elif mutation == "owner":
+                install_visual_records(mind, mind.perception.history.episodes)
             elif mutation == "bank":
-                mind.bank.vectors[0, 0] *= 1j
+                mind.perception.bank.vectors[0, 0] *= 1j
             else:
-                mind._acquisition_generation += 1
+                mind.perception._acquisition_generation += 1
         return value
 
-    monkeypatch.setattr(mind, "_scan_query_matrix", changed)
+    monkeypatch.setattr(mind.perception, "_scan_query_matrix", changed)
     with pytest.raises(ValueError, match="changed during sampling"):
-        mind.query_cooperative(pixels, visible)
+        mind.perception.query_cooperative(pixels, visible)
     assert content_digest(mind.working.content.state()) == before
     assert mind.working_held == held
-    assert mind.last_query_vector is None
+    assert mind.perception.last_query_vector is None
+
+
+@pytest.mark.parametrize("method", ["query_sampling", "query_cooperative"])
+def test_wrapper_rejects_observation_between_completed_search_and_install(
+    codec, monkeypatch, method
+):
+    from cliste.life.visual import sampling
+
+    mind, pixels, visible = prepared(codec, "ordinary")
+    mind.release()
+    original = sampling._sampling_search
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def search(*args, **kwargs):
+            evidence, view = original(*args, **kwargs)
+            assert pool.submit(mind.observe, picture(22)).result(timeout=10) == 1
+            return evidence, view
+
+        monkeypatch.setattr(sampling, "_sampling_search", search)
+        with pytest.raises(ValueError, match="changed during sampling search"):
+            getattr(mind.perception, method)(pixels, visible)
+
+    assert mind.size == 2 and mind.working.episode == 1
+    assert mind.working_origin == "observed"
+    assert content_digest(mind.working.content.state()) == content_digest(
+        mind.perception.history.dense_percept_at(1).state()
+    )
+    assert mind.perception.last_query_vector is None
 
 
 @pytest.mark.parametrize("stage", ["ordinary", "placement", "sampling"])
 def test_wrapper_uses_actual_retained_content_and_preserves_held_and_default_query(codec, stage):
     mind, pixels, visible = prepared(codec, stage)
-    baseline = NativeMind.from_state(codec, mind.state())
-    expected = content_digest(mind.memory.dense_percept(mind.memory.episodes[0]).state())
+    baseline = restore_visual_mind(codec, mind.state())
+    expected = content_digest(
+        mind.perception.history.dense_percept(mind.perception.history.episodes[0]).state()
+    )
     held = mind.working_held
-    result = mind.query_cooperative(pixels, visible)
+    result = mind.perception.query_cooperative(pixels, visible)
     assert result["status"] == "accepted" and result["selected_stage"] == stage
     assert set(result["stage_results"]) == set(result["stages_executed"])
     assert content_digest(mind.working.content.state()) == expected
     assert mind.working_held == held
     assert mind.working.episode == 0 and mind.working_origin == "recalled"
-    assert mind.last_query_vector is not None
-    assert mind.query(pixels, visible) == baseline.query(pixels, visible)
-    assert byte_equal(mind.last_query_vector, baseline.last_query_vector)
+    assert mind.perception.last_query_vector is not None
+    assert mind.perception.query(pixels, visible) == baseline.perception.query(pixels, visible)
+    assert byte_equal(mind.perception.last_query_vector, baseline.perception.last_query_vector)
 
 
 def test_refused_wrapper_preserves_work_and_hold_across_restart(codec):
-    mind = NativeMind(codec, max_patterns=16, score_threshold=1.0)
+    mind = create_visual_mind(codec, max_patterns=16, score_threshold=1.0)
     mind.observe(picture(1))
     mind.recall_episode(0)
     mind.hold()
     before = content_digest(mind.state())
-    result = mind.query_cooperative(*cue())
+    result = mind.perception.query_cooperative(*cue())
     assert result["status"] != "accepted"
     assert result["stages_executed"] == ["ordinary", "placement", "sampling"]
     assert content_digest(mind.state()) == before
-    restored = NativeMind.from_state(codec, mind.state())
+    restored = restore_visual_mind(codec, mind.state())
     assert content_digest(restored.state()) == before
-    assert mind.last_query_vector is not None
+    assert mind.perception.last_query_vector is not None
 
 
 @pytest.mark.parametrize(
@@ -355,9 +390,9 @@ def test_invalid_settings_do_not_commit_any_state(codec, kwargs):
     mind, pixels, visible = prepared(codec, "ordinary")
     before = content_digest(mind.state())
     with pytest.raises(ValueError):
-        mind.query_cooperative(pixels, visible, **kwargs)
+        mind.perception.query_cooperative(pixels, visible, **kwargs)
     assert content_digest(mind.state()) == before
-    assert mind.last_query_vector is None
+    assert mind.perception.last_query_vector is None
 
 
 @pytest.mark.parametrize("stage", ["ordinary", "placement", "sampling"])
@@ -390,7 +425,7 @@ def test_cuda_stages_match_existing_comparison_and_batching(codec, tmp_path, sta
 
 
 def test_cli_option_is_explicit_exclusive_and_raw_only(tmp_path):
-    from cliste.native.cli import _parser, main
+    from cliste.life.visual.cli import _parser, main
 
     args = ["--home", str(tmp_path / "missing"), "query", "cue.png", "mask.png"]
     assert not _parser().parse_args(args).cooperative_search
@@ -405,14 +440,21 @@ def test_cli_option_is_explicit_exclusive_and_raw_only(tmp_path):
 
 @pytest.mark.parametrize("stage", ["ordinary", "placement", "sampling"])
 def test_cli_saves_and_renders_selected_stage_without_changing_held(codec, tmp_path, capsys, stage):
-    from cliste.native import cli, persistence
+    from cliste.life.visual import cli
+    from cliste.life.visual import persistence
 
     home = tmp_path / "native-home"
     mind, _, _ = persistence.birth(
-        home, tmp_path / "codec.pt", codec.identity[1], max_patterns=16, score_threshold=0.99997
+        home,
+        tmp_path / "codec.pt",
+        codec.identity[1],
+        max_patterns=16,
+        score_threshold=0.99997,
     )
     mind, pixels, visible = prepared(codec, stage, mind=mind)
-    expected = content_digest(mind.memory.dense_percept(mind.memory.episodes[0]).state())
+    expected = content_digest(
+        mind.perception.history.dense_percept(mind.perception.history.episodes[0]).state()
+    )
     held = mind.working_held
     persistence.save(home, mind, intake=None)
     source, mask, output = tmp_path / "cue.png", tmp_path / "mask.png", tmp_path / "response.png"

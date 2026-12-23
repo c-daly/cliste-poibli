@@ -6,6 +6,12 @@ import json
 import torch
 
 
+def valid_digest(value: object) -> bool:
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
+
+
 def content_digest(value: object) -> str:
     """Stable value digest independent of pickle metadata and tensor allocation."""
     digest = hashlib.sha256()

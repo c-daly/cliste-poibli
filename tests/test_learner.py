@@ -22,20 +22,70 @@ def identities(rows):
 
 def test_public_width_and_checkpoint_contract(tmp_path):
     memory = Memory()
+    assert memory.dim == 2048
     path = tmp_path / "empty"
     memory.save(path)
+    original = torch.load(path, weights_only=True)
+    assert original["schema"] == 1
+    assert "givens" not in original["state"]
     for width in (1024, 4096, 16384):
-        with pytest.raises(ValueError, match="2048"):
-            Memory(width)
         with pytest.raises(ValueError, match="2048"):
             memory.observe(torch.ones(width, dtype=torch.complex64))
         payload = torch.load(path, weights_only=True)
         payload["state"]["dim"] = width
         payload["digest"] = content_digest(payload["state"])
-        torch.save(payload, path)
-        with pytest.raises(ValueError, match="2048"):
-            Memory.load(path)
+        damaged = tmp_path / f"wrong-width-{width}"
+        torch.save(payload, damaged)
+        with pytest.raises(ValueError, match="invalid clock"):
+            Memory.load(damaged)
     assert not len(memory)
+
+
+@pytest.mark.parametrize("dim", [64, 1024, 4096, 16384])
+def test_declared_width_preserves_nested_admission_and_continuation(tmp_path, dim):
+    memory = Memory(dim, seed=47)
+    assert memory.dim == memory.context.givens.time_dim == dim
+    a, b, c = torch.randn(
+        3, dim, dtype=torch.complex64, generator=torch.Generator().manual_seed(821)
+    )
+    inner = memory.observe(torch.stack((a, b, a)), ticks=0)
+    outer = memory.observe(torch.stack((inner, c)), ticks=7)
+    assert byte_equal(memory.parts(inner), torch.stack((a, b, a)))
+    assert byte_equal(memory.parts(outer), torch.stack((inner, c)))
+    assert byte_equal(memory.recall(torch.stack((a, b)), experiences=True), inner[None])
+
+    path = tmp_path / "declared"
+    memory.save(path)
+    payload = torch.load(path, weights_only=True)
+    assert payload["schema"] == 2
+    assert payload["state"]["dim"] == dim
+    assert "givens" in payload["state"]
+    restored = Memory.load(path)
+    assert restored.context.givens == memory.context.givens
+
+    # Historical independent-learner width ablations wrote this same complete
+    # representation in schema 1, with the standard settings inferred from dim.
+    payload["schema"] = 1
+    del payload["state"]["givens"]
+    payload["digest"] = content_digest(payload["state"])
+    legacy = tmp_path / "legacy"
+    torch.save(payload, legacy)
+    old = Memory.load(legacy)
+    subsequent = memory.observe(c, ticks=3)
+    for life in (restored, old):
+        assert byte_equal(life.parts(inner), torch.stack((a, b, a)))
+        assert byte_equal(life.parts(outer), torch.stack((inner, c)))
+        assert byte_equal(life.observe(c, ticks=3), subsequent)
+        assert byte_equal(life.states, memory.states)
+        assert byte_equal(life.wholes, memory.wholes)
+        assert byte_equal(life.times, memory.times)
+        assert byte_equal(life.context.vector, memory.context.vector)
+
+
+@pytest.mark.parametrize("dim", [False, 0, 13, 64.0])
+def test_invalid_declared_width_is_rejected(dim):
+    with pytest.raises(ValueError, match="invalid clock width"):
+        Memory(dim)
 
 
 def test_restart_preserves_each_membership_and_the_next_whole_and_time(tmp_path):
@@ -161,6 +211,38 @@ def test_command_continues_and_reopens_memory_without_overwriting(tmp_path, caps
     assert not path.exists()
     assert len(Memory.load(tmp_path / "first")) == 1
     assert len(Memory.load(tmp_path / "third")) == 4
+
+
+def test_command_text_uses_the_loaded_memory_width(tmp_path, capsys):
+    original, continued = (tmp_path / name for name in ("original", "continued"))
+    Memory(dim=4096).save(original)
+    assert (
+        cli.main(
+            [
+                "memory",
+                "observe",
+                "--load",
+                str(original),
+                "--save",
+                str(continued),
+                "--text",
+                "bell",
+                "--text",
+                "school",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == [["bell", "school"]]
+    memory = Memory.load(continued)
+    assert memory.dim == 4096
+    assert byte_equal(
+        memory.parts(memory.whole_at(0)),
+        torch.vstack((utf8_vectors("bell", dim=4096), utf8_vectors("school", dim=4096))),
+    )
+    assert cli.main(["memory", "recall", "--load", str(continued), "--text", "bell"]) == 0
+    assert json.loads(capsys.readouterr().out) == [["bell", "school"]]
+    assert not len(Memory.load(original))
 
 
 @pytest.mark.parametrize("context", [[], ["soon"], ["soon", "outside"]])

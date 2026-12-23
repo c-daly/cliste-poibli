@@ -3,13 +3,13 @@ import json
 
 import numpy as np
 import pytest
-import torch
 from PIL import Image
 
 from cliste.core import snapshot
 from cliste.core.givens import Givens
 from cliste.core.mind import Mind
 from cliste.core.replay import reading_units
+from cliste.core.tensors import content_digest
 from cliste.cli import _arrange as arrange, _portion as portion
 from cliste.life.media import (
     MediaError as PhotoError,
@@ -132,11 +132,9 @@ def test_living_in_parts_gives_the_same_mind(tmp_path):
     parts = live(tmp_path / "b", photos[15:], mind=snapshot.load(tmp_path / "b"))
     for name in ("appearances", "units", "episodes", "beliefs"):
         a, b = getattr(whole, name).state(), getattr(parts, name).state()
+        assert a.keys() == b.keys()
         for key in a:
-            x, y = a[key], b[key]
-            if x.is_complex():
-                x, y = torch.view_as_real(x), torch.view_as_real(y)
-            assert torch.equal(x, y), f"{name}.{key}"
+            assert content_digest(a[key]) == content_digest(b[key]), f"{name}.{key}"
     assert history.ages(tmp_path / "b") == history.ages(tmp_path / "a")
 
 

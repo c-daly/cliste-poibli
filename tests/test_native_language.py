@@ -5,11 +5,12 @@ from copy import deepcopy
 import pytest
 import torch
 
-from cliste.native.language import (
+from cliste.codecs.language import (
     CommonLanguageInput,
     LanguageCenter,
     SharedLanguageModel,
     TextProcessor,
+    VisualSemanticHead,
     tokenize_texts,
 )
 
@@ -24,6 +25,15 @@ def deterministic_small_test():
         torch.manual_seed(29)
         yield
     torch.set_num_threads(before)
+
+
+def test_default_language_representations_use_the_common_width():
+    model = SharedLanguageModel()
+    assert model.encode_text(tokenize_texts(["a test"])).shape == (1, 2048)
+    assert model.encode_image(torch.zeros(1, 32, 256)).shape == (1, 2048)
+    assert TextProcessor().dim == 2048
+    assert LanguageCenter().dim == 2048
+    assert VisualSemanticHead().dim == 2048
 
 
 def test_unicode_punctuation_numbers_and_whitespace_survive_exact_form():

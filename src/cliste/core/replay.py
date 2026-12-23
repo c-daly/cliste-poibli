@@ -156,7 +156,8 @@ def _settle_content(
     each weighted by its best fit (all Cliste recalled, a weak late pass counting little), the first
     pass's similarities, and the passes' best fits summed (how many moments' worth the blend holds).
     """
-    g, bank, times = mind.givens, mind.episodes._content, mind.episodes._contexts
+    g = mind.givens
+    bank, times = mind.episodes._trace_rows()
     lam = g.chain_time_weight
     cue = contents.clone()
     norms = cue.norm(dim=1, keepdim=True)
@@ -467,6 +468,14 @@ def _collect(report: ReplayReport, mom: dict[str, list], group: int) -> None:
 
 
 def replay(mind: Mind, budget: int, now_tick: int, mode: str = "signals") -> ReplayReport:
+    """Select replay stretches while advancing the learner's replay RNG coherently."""
+    # This operation grows the belief table and consumes the continuing RNG.
+    # Its successive internal reads use one retained prefix.
+    with mind._writer_lock, mind.episodes._capture_lock():
+        return _replay(mind, budget, now_tick, mode)
+
+
+def _replay(mind: Mind, budget: int, now_tick: int, mode: str) -> ReplayReport:
     if mode not in MODES:
         raise ValueError(f"replay mode must be one of {MODES}, got {mode!r}")
     report = ReplayReport()

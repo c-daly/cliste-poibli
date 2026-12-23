@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 import pytest
 
 from cliste.core import snapshot, snapshot_io
-from cliste.native import perceptual_snapshot, persistence
+from cliste.life import fixed_frame_snapshot as perceptual_snapshot
+from cliste.life.visual import persistence
 
 
 def test_complete_directory_discovery_preserves_each_format_name_and_symlink_policy(tmp_path):

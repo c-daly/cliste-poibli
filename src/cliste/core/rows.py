@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import copy
+
 import torch
 
 
@@ -30,6 +32,10 @@ class Rows:
     @property
     def rows(self) -> torch.Tensor:
         return self.buf[: self.n]
+
+    def fork(self) -> Rows:
+        """Stage appends with a private length and the existing immutable prefix."""
+        return copy(self)
 
     def reserve(self, need: int) -> None:
         """Make room for `need` total rows without changing logical length or contents."""

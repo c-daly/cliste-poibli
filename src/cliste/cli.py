@@ -595,7 +595,8 @@ def _perceptual_device(args: argparse.Namespace) -> str:
 
 
 def cmd_perceptual_birth(args: argparse.Namespace) -> int:
-    from cliste.native import perceptual_snapshot
+    from cliste.life import fixed_frame_snapshot as perceptual_snapshot
+    from cliste.life.fixed_frame import fixed_frame
     from cliste.observer.log import record_saved
 
     incompatible = (
@@ -621,20 +622,21 @@ def cmd_perceptual_birth(args: argparse.Namespace) -> int:
         max_batch=args.max_batch,
         workspace_mib=args.workspace_mib,
     )
+    component = fixed_frame(mind)
     record_saved(
         args.home,
         name,
         "perceptual-birth",
         seed=args.seed,
-        model_sha256=mind.vision.checkpoint_sha256,
-        dim=mind.spec.dim,
+        model_sha256=component.vision.checkpoint_sha256,
+        dim=component.spec.dim,
     )
-    print(f"Born perceptual life at {args.home}: D={mind.spec.dim}, snapshot {name}")
+    print(f"Born perceptual life at {args.home}: D={component.spec.dim}, snapshot {name}")
     return 0
 
 
 def _perceptual_life(args: argparse.Namespace):
-    from cliste.native import perceptual_snapshot
+    from cliste.life import fixed_frame_snapshot as perceptual_snapshot
     from cliste.life.perceptual import PerceptualLife
 
     _check_keep(args)
@@ -708,7 +710,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 on_batch=progress,
             )
         except KeyboardInterrupt:
-            from cliste.native import perceptual_snapshot
+            from cliste.life import fixed_frame_snapshot as perceptual_snapshot
 
             # An interrupt can arrive after LATEST replacement but before save returns.
             # Resolve the complete published pair rather than trust our previous receipt.
@@ -785,6 +787,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
     """Use explicit snapshots so a continuing memory never overwrites a different life."""
     from cliste.core.memory import Memory
     from cliste.core.tensors import content_digest
+    from cliste.core.vector_storage import State, VectorMember, state_digest
     from cliste.codecs.text import read_utf8, utf8_vectors
 
     operation = args.operation
@@ -807,7 +810,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
                 ):
                     raise ValueError(f"expected complex64 states of width {memory.dim}")
         else:
-            rows = [utf8_vectors(part) for part in args.text]
+            rows = [utf8_vectors(part, dim=memory.dim) for part in args.text]
     except (EOFError, IndexError, RuntimeError, pickle.UnpicklingError) as exc:
         raise ValueError("unreadable memory or state file") from exc
     cues = torch.vstack(rows)
@@ -822,13 +825,21 @@ def cmd_memory(args: argparse.Namespace) -> int:
     else:
         found = memory.lookup([cues])[0]
 
-    def render(part: torch.Tensor) -> str | dict[str, str]:
+    def render(part: State) -> str | dict:
+        if isinstance(part, VectorMember):
+            return {
+                "digest": state_digest(part),
+                "representation": part.representation,
+                "producer": part.producer,
+                "width": part.width,
+                "dtype": str(part.dtype),
+            }
         try:
             return read_utf8(part[None])
         except ValueError:
             return {"digest": content_digest(part)}
 
-    result = [[render(part) for part in memory.parts(w)] for w in found]
+    result = [[render(part) for part in memory.members(w)] for w in found]
     if args.save:
         memory.save(args.save)
     print(json.dumps(result, ensure_ascii=False))
@@ -1048,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 130
     if arguments and arguments[0] == "native":
-        from cliste.native.cli import main as native_main
+        from cliste.life.visual.cli import main as native_main
 
         try:
             native_main(arguments[1:])

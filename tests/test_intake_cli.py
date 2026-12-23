@@ -7,7 +7,8 @@ import torch
 from PIL import Image
 
 from cliste import cli
-from cliste.native import perceptual_snapshot
+from cliste.life import fixed_frame_snapshot as perceptual_snapshot
+from cliste.life.fixed_frame import fixed_frame
 from cliste.life.lock import home_lock
 from cliste.life.perceptual import PerceptualLife
 from perception_reference import write_checkpoint
@@ -49,8 +50,8 @@ def test_cli_resume_with_missing_observer_and_relocated_source(runtime, tmp_path
     assert command("recall", "--episode", 0) == 0
     after, continued, _ = perceptual_snapshot.load_bundle_named(home)
     assert continued == cursor
-    assert torch.equal(before.content.rows, after.content.rows)
-    assert torch.equal(before.contexts.rows, after.contexts.rows)
+    assert torch.equal(fixed_frame(before).raws(), fixed_frame(after).raws())
+    assert torch.equal(before.contexts, after.contexts)
     assert not torch.equal(before.context.vector, after.context.vector)
     saved = hashes(home)
     assert command("render", "--out", tmp_path / "readback.png") == 0
@@ -60,12 +61,12 @@ def test_cli_resume_with_missing_observer_and_relocated_source(runtime, tmp_path
     assert command("ingest", moved, "--resume") == 0
     final, cursor, _ = perceptual_snapshot.load_bundle_named(home)
     assert final.size == 6 and cursor.status == "complete"
-    assert torch.equal(before.content.rows, final.content.rows[:4])
+    assert torch.equal(fixed_frame(before).raws(), fixed_frame(final).raws()[:4])
     assert len(perceptual_snapshot.complete_snapshots(home)) == 3
     manifest = json.loads(
         (home / "snapshots" / perceptual_snapshot.latest_name(home) / "manifest.json").read_text()
     )
-    assert manifest["format"] == 5 and "intake.json" in manifest["sha256"]
+    assert manifest["format"] == 10 and "intake.json" in manifest["sha256"]
 
 
 def test_busy_life_and_invalid_options_do_not_modify_it(runtime, tmp_path, capsys):

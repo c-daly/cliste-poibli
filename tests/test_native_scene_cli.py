@@ -6,9 +6,10 @@ from PIL import Image
 import pytest
 import torch
 
-from cliste.native import cli, persistence
-from cliste.native.life import NativeLife
-from cliste.native.mind import NativeMind
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
+from cliste.life.visual.runtime import NativeLife
+from cliste.life.visual.perception import VisualPerception
 from cliste.core.snapshot_io import digest
 from test_native_working_operations import codec, execution, picture  # noqa: F401
 
@@ -42,7 +43,7 @@ def directed_scene(monkeypatch, *, accepted=True):
         assert pixels.shape == visibility.shape == (3, 160, 240)
         assert max_fields == 3
         if accepted:
-            self.recall_episode(0)
+            self.mind.recall_episode(0)
         return dict(
             status="accepted" if accepted else "ambiguous",
             candidate=0,
@@ -51,7 +52,7 @@ def directed_scene(monkeypatch, *, accepted=True):
             components=[0.71, 0.69],
         )
 
-    monkeypatch.setattr(NativeMind, "query_scene", query)
+    monkeypatch.setattr(VisualPerception, "query_scene", query)
 
 
 def test_scene_cli_persists_usable_work_then_temporal_step(tmp_path, codec, monkeypatch, capsys):
@@ -118,9 +119,9 @@ def test_scene_failure_before_publication_rolls_back(tmp_path, codec, monkeypatc
         raise RuntimeError("injected scene failure")
 
     if failure == "decode":
-        monkeypatch.setattr(life.mind, "render_working", fail)
+        monkeypatch.setattr(life.mind.perception, "render_working", fail)
     elif failure == "write":
-        monkeypatch.setattr("cliste.native.life.write_image", fail)
+        monkeypatch.setattr("cliste.life.visual.runtime.write_image", fail)
     else:
         monkeypatch.setattr(life, "_save", fail)
     image = picture(19, 160, 240)

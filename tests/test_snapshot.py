@@ -9,6 +9,7 @@ from cliste.core import snapshot
 from cliste.core.givens import Givens
 from cliste.codecs.innate import Innate, InnateNet, file_sha256
 from cliste.core.mind import Mind
+from cliste.core.tensors import content_digest
 
 
 def lived(frames, upto, mind=None):
@@ -28,10 +29,7 @@ def assert_same_mind(a, b):
         sa, sb = getattr(a, name).state(), getattr(b, name).state()
         assert sa.keys() == sb.keys()
         for key in sa:
-            x, y = sa[key], sb[key]
-            if x.is_complex():
-                x, y = torch.view_as_real(x), torch.view_as_real(y)
-            assert torch.equal(x, y), f"{name}.{key}"
+            assert content_digest(sa[key]) == content_digest(sb[key]), f"{name}.{key}"
     assert a.givens == b.givens and torch.equal(a.rng.get_state(), b.rng.get_state())
 
 

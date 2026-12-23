@@ -59,12 +59,16 @@ def ingest(
     It must not mutate the life. Durable observer receipts are written after save.
     A stopped partial decode is discarded; an encoding batch finishes before stop.
     """
+    from cliste.life.fixed_frame import fixed_frame
+    from cliste.life.fixed_frame_snapshot import validate_intake_count
+
     if max_batches is not None:
         _integer("max_batches", max_batches, 1)
     stopping = stop_requested or (lambda: False)
     media = inspect_source(source)
     device = f"cuda:{life.mind.device.index or 0}" if life.mind.device.type == "cuda" else "cpu"
-    effective = life.mind.vision.effective_batch_size
+    component = fixed_frame(life.mind)
+    effective = component.vision.effective_batch_size
     supplied = {
         "start_frame": start_frame,
         "stop_frame": stop_frame,
@@ -84,7 +88,7 @@ def ingest(
                 raise ValueError(f"{key} differs from the saved intake")
         if cursor.device != device or cursor.batch_size > effective:
             raise ValueError("saved intake requires its original device and batch capacity")
-        cursor.validate_episode_count(life.mind.size)
+        validate_intake_count(cursor, life.mind.size, component.eligible_indices())
     else:
         requested_batch = 4 if batch_size is None else batch_size
         _integer("batch_size", requested_batch, 1)
@@ -99,7 +103,7 @@ def ingest(
             stop_frame=stop_frame,
             every=stride,
             batch_size=min(requested_batch, effective),
-            ticks=life.mind.spec.photo_ticks if ticks is None else ticks,
+            ticks=component.spec.photo_ticks if ticks is None else ticks,
             checkpoint_batches=8 if checkpoint_batches is None else checkpoint_batches,
             next_ordinal=start,
             admitted=0,

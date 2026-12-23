@@ -1,11 +1,11 @@
 import torch
 
-from cliste.native.action_effects import ActionEffects
 from cliste.codecs.track_pairs import TrackPairs
+from cliste.codecs.tracks import spatial_frequencies
 
 
 def test_batch_preserves_individual_evidence_and_earlier_prefix():
-    codec = TrackPairs(ActionEffects(()).frequencies)
+    codec = TrackPairs(spatial_frequencies())
     states = codec.state(torch.tensor([[0.0, 0.0], [0.21, -0.4]]))
     actions = codec.action(torch.tensor([[0.11, 0.22], [0.22, 0.11]]))
     effects = codec.translation(torch.tensor([[0.10, 0.0], [-0.10, 0.0]]))

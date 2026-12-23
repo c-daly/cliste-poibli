@@ -10,7 +10,7 @@ import torch
 
 from cliste.codecs.vision import NativeModel, _NativeNet
 from cliste.codecs.features import FeatureCodec
-from cliste.native.teaching_workspace import TeachingWorkspace
+from cliste.life.teaching_workspace import TeachingWorkspace
 from cliste.viewer.teaching import create_app, main
 from perception_reference import checkpoint_state
 from test_teaching_workspace import (
@@ -43,7 +43,7 @@ def reader(codec):
 
 @pytest.fixture
 def setup(tmp_path, codec, reader, monkeypatch):
-    from cliste.native import reading
+    from cliste.codecs import visual_reading as reading
 
     seen = []
 

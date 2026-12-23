@@ -3,7 +3,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 name = "cliste"
-version = "0.2.0"
+version = "0.3.0"
 description = "Research toward a flexible cognitive substrate using vector symbolic representations."
 requires-python = ">=3.12,<3.13"
 dependencies = [

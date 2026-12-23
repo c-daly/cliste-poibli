@@ -23,10 +23,10 @@ from sophia.ingestion.cliste_adapter import ClisteAdapter  # noqa: E402
 from sophia.ingestion.media_service import MediaIngestionService  # noqa: E402
 from sophia.storage.media_storage import MediaStorageService  # noqa: E402
 
-from cliste.native.integration import PerceptualMemory  # noqa: E402
+from cliste.life.integration import PerceptualMemory  # noqa: E402
 from cliste.codecs.vision import NativeModel  # noqa: E402
 from cliste.codecs.features import FeatureCodec  # noqa: E402
-from cliste.native.teaching_workspace import TeachingWorkspace  # noqa: E402
+from cliste.life.teaching_workspace import TeachingWorkspace  # noqa: E402
 import test_teaching_workspace as teaching_fixtures  # noqa: E402
 
 codec = teaching_fixtures.codec

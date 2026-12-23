@@ -6,9 +6,10 @@ from PIL import Image
 import pytest
 import torch
 
-from cliste.native import cli, persistence
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
 from cliste.core.tensors import content_digest
-from cliste.native.life import NativeLife
+from cliste.life.visual.runtime import NativeLife
 from cliste.core.snapshot_io import digest
 from test_native_revisable import glimpse
 from test_native_working_operations import codec, execution, picture  # noqa: F401
@@ -61,7 +62,7 @@ def test_cli_glimpses_survive_separate_commands_and_end_keeps_work(tmp_path, cod
     before = content_digest(restored.working.content.state())
     cli.main([*args, "end-scene"])
     restored, _, _ = persistence.load(life.home)
-    assert restored.scene_recall_state() is None
+    assert restored.perception.scene_recall_state() is None
     assert content_digest(restored.working.content.state()) == before
     capsys.readouterr()
     status = cli.main([*args, "status"])
@@ -84,9 +85,9 @@ def test_observation_failure_reconciles_evidence_and_work(tmp_path, codec, monke
         raise RuntimeError("injected evidence failure")
 
     if failure == "decode":
-        monkeypatch.setattr(life.mind, "render_working", fail)
+        monkeypatch.setattr(life.mind.perception, "render_working", fail)
     elif failure == "write":
-        monkeypatch.setattr("cliste.native.life.write_image", fail)
+        monkeypatch.setattr("cliste.life.visual.runtime.write_image", fail)
     elif failure == "save":
         monkeypatch.setattr(life, "_save", fail)
     else:
@@ -101,8 +102,8 @@ def test_observation_failure_reconciles_evidence_and_work(tmp_path, codec, monke
         life.observe_scene(*glimpse(pixels, 0), max_fields=1, render=output)
     if failure == "post_pointer":
         assert life.last_snapshot != previous
-        assert len(life.mind.scene_recall_state()["fields"]) == 1
-        assert life.mind.scene_recall_state()["owns_working"]
+        assert len(life.mind.perception.scene_recall_state()["fields"]) == 1
+        assert life.mind.perception.scene_recall_state()["owns_working"]
         assert content_digest(life.mind.state()) == content_digest(
             persistence.load(life.home)[0].state()
         )
@@ -125,4 +126,4 @@ def test_failed_hold_keeps_retraction_ownership(tmp_path, codec, monkeypatch):
     with pytest.raises(RuntimeError, match="hold save failed"):
         life.hold()
     assert content_digest(life.mind.state()) == before
-    assert life.mind.scene_recall_state()["owns_working"]
+    assert life.mind.perception.scene_recall_state()["owns_working"]

@@ -11,6 +11,7 @@ from cliste.cli import _Interrupts
 from cliste.life.intake import ingest
 from cliste.life.lock import home_lock
 from cliste.life.perceptual import PerceptualLife, image_tensor
+from cliste.life.fixed_frame import fixed_frame
 from test_perceptual import assert_state_equal, mind_on
 
 
@@ -21,7 +22,7 @@ def prepared(tmp_path, monkeypatch):
     for index in range(11):
         Image.new("RGB", (70, 80), (index * 19, 77, 113)).save(folder / f"{index:02}.png")
     mind = mind_on()
-    mind.vision.effective_batch_size = 4
+    fixed_frame(mind).vision.effective_batch_size = 4
     life = PerceptualLife(mind, tmp_path / "life")
     saves = []
 
@@ -42,11 +43,11 @@ def test_resume_pause_and_old_recall_match_continuous_reference(prepared):
     assert result.status == "paused" and result.admitted == 8 and result.next_ordinal == 8
     assert result.metrics["max_buffered_images"] == 4
     first_cursor = life.intake
-    before = life.mind.state()
+    before = fixed_frame(life.mind).raws()
     life.pause(50)
     life.recall(0)
     assert life.intake == first_cursor
-    assert torch.equal(before["content"], life.mind.content.rows)
+    assert torch.equal(before, fixed_frame(life.mind).raws())
     result = ingest(life, folder, resume=True, on_batch=receipts.append)
     assert result.status == "complete" and result.admitted == 3 and life.mind.size == 11
     assert [n for r in receipts for n in r["ordinals"]] == list(range(11))
@@ -81,16 +82,35 @@ def test_refused_resume_does_not_change_state_or_publish(prepared, change):
     elif change == "device":
         life.intake = replace(life.intake, device="cuda")
     else:
-        life.mind.vision.effective_batch_size = 2
+        fixed_frame(life.mind).vision.effective_batch_size = 2
     with pytest.raises(ValueError):
         ingest(life, folder, resume=True, **options)
     assert_state_equal(before, life.mind.state())
     assert len(saves) == count
 
 
+def test_resume_cannot_count_an_independent_ordinary_encounter_as_source_intake(prepared):
+    life, folder, saves = prepared
+    ingest(life, folder, max_batches=1)
+    original = life.intake
+    assert original.admitted == 4
+    life.mind.admit_encoded(torch.ones(life.mind.givens.dim, dtype=torch.complex64))
+    cursor = replace(original, admitted=5, next_ordinal=5)
+    life.intake = cursor
+    before, count = life.mind.state(), len(saves)
+    with pytest.raises(ValueError, match="intake progress|fixed-frame"):
+        ingest(life, folder, resume=True)
+    assert_state_equal(life.mind.state(), before)
+    assert life.intake == cursor and len(saves) == count
+    life.intake = original
+    assert ingest(life, folder, resume=True).admitted == 7
+    assert len(fixed_frame(life.mind).eligible_indices()) == 11 and life.mind.size == 12
+
+
 def test_encoding_failure_publishes_only_complete_prefix(prepared, monkeypatch):
     life, folder, saves = prepared
-    original = life.mind.vision.encode_raw
+    sensor = fixed_frame(life.mind).vision
+    original = sensor.encode_raw
     calls = 0
 
     def encode(images):
@@ -100,12 +120,12 @@ def test_encoding_failure_publishes_only_complete_prefix(prepared, monkeypatch):
             raise RuntimeError("injected encoder failure")
         return original(images)
 
-    monkeypatch.setattr(life.mind.vision, "encode_raw", encode)
+    monkeypatch.setattr(sensor, "encode_raw", encode)
     with pytest.raises(RuntimeError, match="injected"):
         ingest(life, folder)
     assert life.mind.size == 4
     assert saves[-1][1].next_ordinal == 4 and saves[-1][1].admitted == 4
-    monkeypatch.setattr(life.mind.vision, "encode_raw", original)
+    monkeypatch.setattr(sensor, "encode_raw", original)
     assert ingest(life, folder, resume=True).admitted == 7
 
 
@@ -168,7 +188,7 @@ def test_forced_stop_leaves_last_durable_prefix(prepared):
     with pytest.raises(KeyboardInterrupt):
         ingest(life, folder, checkpoint_batches=1, on_batch=force)
     assert life.mind.size == 8
-    assert saves[-1][0]["content"].shape[0] == 4
+    assert len(saves[-1][0]["memory"]["state"]["times"]) == 4
     assert saves[-1][1].next_ordinal == 4
 
 

@@ -6,13 +6,28 @@ import json
 import pytest
 import torch
 
-from cliste.native import teaching
+from cliste.life import teaching
 from cliste.codecs.features import DensePercept
-from cliste.core.tensors import content_digest
+from cliste.core.givens import Givens
+from cliste.core.memory import Memory
+from cliste.core.mind import Mind
+from cliste.core.tensors import byte_equal, content_digest
+from cliste.core.vector_storage import VectorMember
+from cliste.life.lesson_evidence import LessonEvidence
 from cliste.codecs.representation import dimension_vectors
-from cliste.native.teaching import TeachingMemory, compare_percepts, cue
+from cliste.life.teaching import TeachingMemory, compare_percepts, cue
 
 IDENTITY = ("a" * 64, "b" * 64)
+
+
+def new_teaching(**kwargs):
+    return TeachingMemory(Mind(Givens(dim=64, time_dim=64)), IDENTITY, **kwargs)
+
+
+def restore_teaching(state, common_state):
+    common = Memory.from_state(common_state)
+    mind = Mind(common.context.givens, memory=common)
+    return TeachingMemory.from_state(state, mind=mind, identity=IDENTITY)
 
 
 def vector(index, value=1):
@@ -44,13 +59,13 @@ def teach(memory, source=None, target=None, **kwargs):
 
 
 def test_unseen_related_cue_changes_rank_and_reports_untaught_control():
-    memory = TeachingMemory(64, IDENTITY, score_space="raw")
+    memory = new_teaching(score_space="raw")
     teach(memory)
     # A distinct vector was never a lesson endpoint or an admitted image ID.
     query = percept(0.9 * vector(0) + 0.1 * vector(2))
     candidates = [percept(vector(2)), percept(vector(1)), percept(vector(3))]
     baseline = torch.tensor([0.4, 0.0, 0.1])
-    before = TeachingMemory(64, IDENTITY).score(query, candidates, baseline)
+    before = new_teaching().score(query, candidates, baseline)
     result = memory.score(query, candidates, baseline)
     expected = (0.9 / (0.9**2 + 0.1**2) ** 0.5) ** 4
     assert before["ranking"] == [0, 2, 1]
@@ -64,8 +79,8 @@ def test_unseen_related_cue_changes_rank_and_reports_untaught_control():
 
 
 def test_provenance_names_never_supply_scores_and_content_duplicates_receive_equal_effect():
-    first = TeachingMemory(64, IDENTITY, score_space="raw")
-    second = TeachingMemory(64, IDENTITY, score_space="raw")
+    first = new_teaching(score_space="raw")
+    second = new_teaching(score_space="raw")
     teach(first, source_ref="meaningful-sounding-word", target_ref="candidate-zero")
     teach(second, lesson_id="different", source_ref="unrelated", target_ref="anything")
     query = percept(vector(0))
@@ -77,8 +92,9 @@ def test_provenance_names_never_supply_scores_and_content_duplicates_receive_equ
 
 
 def test_revocation_restores_baseline_and_does_not_create_a_negative_relation():
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     teach(memory)
+    retained = content_digest(memory.mind.memory.state())
     candidates = [percept(vector(1)), percept(vector(2))]
     baseline = torch.tensor([0.1, 0.7])
     assert memory.score(percept(vector(0)), candidates, baseline)["ranking"] == [0, 1]
@@ -90,28 +106,47 @@ def test_revocation_restores_baseline_and_does_not_create_a_negative_relation():
     assert result["activated_lessons"] == []
     assert memory.describe()["lesson_count"] == 1
     assert memory.describe()["active_lesson_count"] == 0
+    assert content_digest(memory.mind.memory.state()) == retained
+    assert all(
+        byte_equal(actual, expected)
+        for actual, expected in zip(
+            memory.lesson_evidence("lesson-one"), (vector(0), vector(1)), strict=True
+        )
+    )
     with pytest.raises(ValueError, match="unknown"):
         memory.revoke("missing")
 
 
 def test_round_trip_and_fork_own_tensor_storage_and_mutations():
     source, target = percept(vector(0)), percept(vector(1))
-    memory = TeachingMemory(64, IDENTITY, exponent=1, gain=0.3)
+    memory = new_teaching(exponent=1, gain=0.3)
     memory.teach(source, target, lesson_id="one", source_ref="a", target_ref="b")
     expected = content_digest(memory.state())
+    expected_common = content_digest(memory.mind.memory.state())
     source.raw.zero_()
     target.raw.zero_()
     snapshot = memory.state()
-    fork = TeachingMemory.from_state(snapshot, dim=64, identity=IDENTITY)
+    json.dumps(snapshot, allow_nan=False)
+    common_snapshot = memory.mind.memory.state()
+    fork = restore_teaching(snapshot, common_snapshot)
     assert content_digest(fork.state()) == expected
-    snapshot["lessons"][0]["source"].zero_()
-    snapshot["lessons"][0]["target"].zero_()
+    snapshot["lessons"][0]["evidence"]["digest"] = "changed"
+    for member in common_snapshot["state"]["typed"].values():
+        member["value"].zero_()
+    for item in fork.lesson_evidence("one"):
+        item.zero_()
     assert content_digest(fork.state()) == content_digest(memory.state()) == expected
+    assert content_digest(fork.mind.memory.state()) == expected_common
+    assert content_digest(memory.mind.memory.state()) == expected_common
+    for learner in (memory, fork):
+        x, y = learner.lesson_evidence("one")
+        assert byte_equal(x, vector(0)) and byte_equal(y, vector(1))
     fork.revoke("one")
     teach(fork, lesson_id="two")
     assert memory.describe()["active_lesson_count"] == 1
     assert fork.describe()["lesson_count"] == 2
     assert content_digest(memory.state()) == expected
+    assert content_digest(memory.mind.memory.state()) == expected_common
     assert memory.describe()["vector_bytes"] == 16 * 64
     description = memory.describe()
     description["lessons"][0]["active"] = False
@@ -129,7 +164,7 @@ def test_all_regions_contribute_and_intensity_scale_does_not_dominate_pooling():
 
 
 def test_zero_and_canceled_cues_are_explicit_no_signal():
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     teach(memory)
     canceled = percept(torch.stack([vector(0), -vector(0)]))
     assert not bool(cue(canceled).any())
@@ -148,7 +183,7 @@ def test_broad_and_selective_rules_retain_activation_magnitude_and_strength():
     query = percept(vector(0) + vector(2))
     results = []
     for exponent in (1, 4):
-        memory = TeachingMemory(64, IDENTITY, exponent=exponent, gain=0.5)
+        memory = new_teaching(exponent=exponent, gain=0.5)
         teach(memory, strength=0.2)
         results.append(memory.score(query, [percept(vector(1))], torch.zeros(1)))
     assert results[0]["scores"][0] == pytest.approx(0.1 * 0.5**0.5, abs=1e-7)
@@ -157,7 +192,7 @@ def test_broad_and_selective_rules_retain_activation_magnitude_and_strength():
 
 
 def test_multiple_active_targets_bundle_and_normalize_total_strength():
-    memory = TeachingMemory(64, IDENTITY, score_space="raw")
+    memory = new_teaching(score_space="raw")
     teach(memory, strength=2)
     teach(memory, target=percept(vector(2)), strength=2, lesson_id="second")
     result = memory.score(
@@ -177,7 +212,7 @@ def test_multiple_active_targets_bundle_and_normalize_total_strength():
     "operation", ["teach-source", "teach-target", "query", "candidate", "compare"]
 )
 def test_same_dimension_different_codec_is_rejected(operation):
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     good = percept(vector(0))
     bad = percept(vector(1), identity=("c" * 64, "d" * 64))
     with pytest.raises(ValueError, match="codec identity"):
@@ -195,7 +230,7 @@ def test_same_dimension_different_codec_is_rejected(operation):
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 def test_nonfinite_vector_or_baseline_rejected_without_acquisition(value):
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     bad = percept(vector(0, value))
     with pytest.raises(ValueError, match="finite"):
         teach(memory, source=bad)
@@ -206,14 +241,31 @@ def test_nonfinite_vector_or_baseline_rejected_without_acquisition(value):
 
 @pytest.mark.parametrize(
     "mutation",
-    ["schema", "descriptor", "dimension", "identity", "extra", "zero", "duplicate", "active"],
+    [
+        "schema",
+        "legacy_schema",
+        "descriptor",
+        "dimension",
+        "identity",
+        "extra",
+        "zero",
+        "duplicate",
+        "duplicate_row",
+        "active",
+        "digest",
+        "layout",
+        "producer",
+        "related",
+    ],
 )
 def test_malformed_saved_state_cannot_silently_load(mutation):
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     teach(memory)
     state = memory.state()
     if mutation == "schema":
         state["schema"] = True
+    elif mutation == "legacy_schema":
+        state["schema"] = 2
     elif mutation == "descriptor":
         state["descriptor"] = "different-pooling"
     elif mutation == "dimension":
@@ -223,30 +275,57 @@ def test_malformed_saved_state_cannot_silently_load(mutation):
     elif mutation == "extra":
         state["hidden_answer_table"] = {}
     elif mutation == "zero":
-        state["lessons"][0]["source"].zero_()
+        member = VectorMember(torch.zeros_like(vector(0)), teaching.SOURCE_CUE, IDENTITY)
+        target = VectorMember(vector(1), teaching.TARGET_CUE, IDENTITY)
+        state["lessons"][0]["evidence"] = LessonEvidence(memory.mind).admit([member, target])
     elif mutation == "duplicate":
         state["lessons"].append(deepcopy(state["lessons"][0]))
+    elif mutation == "duplicate_row":
+        duplicate = deepcopy(state["lessons"][0])
+        duplicate["lesson_id"] = "different-id"
+        state["lessons"].append(duplicate)
     elif mutation == "active":
         state["lessons"][0]["active"] = 1
+    elif mutation == "digest":
+        state["lessons"][0]["evidence"]["digest"] = "0" * 64
+    elif mutation == "layout":
+        member = VectorMember(vector(0), teaching.TARGET_CUE, IDENTITY)
+        target = VectorMember(vector(1), teaching.SOURCE_CUE, IDENTITY)
+        state["lessons"][0]["evidence"] = LessonEvidence(memory.mind).admit([member, target])
+    elif mutation == "producer":
+        member = VectorMember(vector(0), teaching.SOURCE_CUE, ("d" * 64, "e" * 64))
+        target = VectorMember(vector(1), teaching.TARGET_CUE, IDENTITY)
+        state["lessons"][0]["evidence"] = LessonEvidence(memory.mind).admit([member, target])
+    elif mutation == "related":
+        state["lessons"][0]["related"] = [0, 0]
     with pytest.raises(ValueError):
-        TeachingMemory.from_state(state, dim=64, identity=IDENTITY)
+        restore_teaching(state, memory.mind.memory.state())
 
 
 def test_invalid_lesson_and_configuration_leave_state_unchanged():
     for kwargs in ({"exponent": 0}, {"gain": -1}, {"gain": float("nan")}):
         with pytest.raises(ValueError):
-            TeachingMemory(64, IDENTITY, **kwargs)
-    memory = TeachingMemory(64, IDENTITY)
+            new_teaching(**kwargs)
+    memory = new_teaching()
     teach(memory)
     before = content_digest(memory.state())
-    for kwargs in ({}, {"lesson_id": ""}, {"lesson_id": "two", "strength": 0}):
+    common = content_digest(memory.mind.memory.state())
+    for kwargs in (
+        {},
+        {"lesson_id": ""},
+        {"lesson_id": "two", "strength": 0},
+        {"lesson_id": "two", "source_episode": 0},
+        {"lesson_id": "two", "source_episode": 1, "target_episode": 0},
+        {"lesson_id": "two", "source_episode": True, "target_episode": 0},
+    ):
         with pytest.raises(ValueError):
             teach(memory, **kwargs)
     assert content_digest(memory.state()) == before
+    assert content_digest(memory.mind.memory.state()) == common
 
 
 def test_empty_candidates_and_zero_gain_are_supported():
-    memory = TeachingMemory(64, IDENTITY, gain=0)
+    memory = new_teaching(gain=0)
     teach(memory)
     empty = memory.score(percept(vector(0)), [], torch.empty(0))
     assert empty["scores"] == empty["ranking"] == []
@@ -308,7 +387,7 @@ def test_comparison_bounds_pair_matrices_and_matches_independent_full_calculatio
 
 
 def test_teaching_batch_boundary_keeps_all_examples_and_candidates(monkeypatch):
-    memory = TeachingMemory(64, IDENTITY, score_space="raw")
+    memory = new_teaching(score_space="raw")
     for index in range(67):
         teach(memory, lesson_id=str(index), target=percept(vector(index % 2 + 1)))
     calls, original = [], torch.stack
@@ -335,8 +414,8 @@ def test_centering_corrects_common_component_dominance_without_changing_baseline
     baseline = torch.tensor([0.9, 0.7, 0.4])
     # A held-out cue retains the source-specific direction, with new content.
     query = percept(10 * vector(0) + vector(1) + 0.15 * vector(4))
-    raw = TeachingMemory(64, IDENTITY, score_space="raw")
-    centered = TeachingMemory(64, IDENTITY)
+    raw = new_teaching(score_space="raw")
+    centered = new_teaching()
     for memory in (raw, centered):
         teach(memory, source=source, target=target)
     a, b = raw.score(query, candidates, baseline), centered.score(query, candidates, baseline)
@@ -357,7 +436,7 @@ def test_centering_corrects_common_component_dominance_without_changing_baseline
 
 
 def test_centered_cancellation_and_absent_cues_cannot_fabricate_matches():
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     source, target = percept(vector(0)), percept(vector(1))
     teach(memory, source=source, target=target)
     baseline = torch.zeros(2)
@@ -379,8 +458,8 @@ def test_centered_cancellation_and_absent_cues_cannot_fabricate_matches():
 
 @pytest.mark.parametrize("count", [0, 1])
 def test_centering_requires_two_candidates_and_reports_fallback(count):
-    raw = TeachingMemory(64, IDENTITY, score_space="raw")
-    centered = TeachingMemory(64, IDENTITY)
+    raw = new_teaching(score_space="raw")
+    centered = new_teaching()
     for memory in (raw, centered):
         teach(memory)
     candidates = [percept(vector(1))] * count
@@ -393,17 +472,16 @@ def test_centering_requires_two_candidates_and_reports_fallback(count):
     assert a["activated_lessons"] == b["activated_lessons"]
 
 
-def test_legacy_state_restores_raw_scoring_and_new_state_preserves_centering():
-    raw = TeachingMemory(64, IDENTITY, score_space="raw")
-    centered = TeachingMemory(64, IDENTITY)
+def test_state_preserves_raw_and_centered_scoring_with_common_evidence():
+    raw = new_teaching(score_space="raw")
+    centered = new_teaching()
     for memory in (raw, centered):
         teach(memory)
-    assert raw.state()["schema"] == 1
-    assert "score_space" not in raw.state()
-    assert centered.state()["schema"] == 2
+    assert raw.state()["schema"] == centered.state()["schema"] == 3
+    assert raw.state()["score_space"] == "raw"
     assert centered.state()["score_space"] == "candidate_centered"
     for memory in (raw, centered):
-        restored = TeachingMemory.from_state(memory.state(), dim=64, identity=IDENTITY)
+        restored = restore_teaching(memory.state(), memory.mind.memory.state())
         query, candidates = percept(vector(0)), [percept(vector(1)), percept(vector(2))]
         assert restored.score(query, candidates, torch.zeros(2)) == memory.score(
             query, candidates, torch.zeros(2)
@@ -412,15 +490,110 @@ def test_legacy_state_restores_raw_scoring_and_new_state_preserves_centering():
         assert restored.describe()["score_space"] == memory.score_space
 
 
-@pytest.mark.parametrize("invalid", [None, "unknown", "raw", 1, []])
-def test_schema_two_requires_explicit_valid_centered_space(invalid):
-    state = TeachingMemory(64, IDENTITY).state()
+@pytest.mark.parametrize("invalid", [None, "unknown", "centered", 1, []])
+def test_schema_three_requires_explicit_valid_score_space(invalid):
+    memory = new_teaching()
+    state = memory.state()
     if invalid is None:
         del state["score_space"]
     else:
         state["score_space"] = invalid
     with pytest.raises(ValueError, match="unsupported teaching state"):
-        TeachingMemory.from_state(state, dim=64, identity=IDENTITY)
+        restore_teaching(state, memory.mind.memory.state())
+
+
+def test_lesson_retains_exact_cues_and_earlier_links_during_held_work():
+    memory = new_teaching(score_space="raw")
+    mind = memory.mind
+    left = mind.admit_encoded(vector(5))
+    right = mind.admit_encoded(vector(6))
+    mind.hold()
+    held = mind.working
+    raw_source = percept(vector(0) + 0.27 * vector(2))
+    retained_target = percept(vector(1) - 0.13 * vector(3))
+    teach(
+        memory,
+        source=raw_source,
+        target=retained_target,
+        source_episode=left,
+        target_episode=right,
+    )
+    receipt = memory.lesson_reference("lesson-one")
+    view = mind.memory.read_view()
+    assert receipt["row"] == 2
+    assert len(view) == 3 and mind.working is held
+    assert byte_equal(view.time_at(right), view.time_at(receipt["row"]))
+    x, y, source_whole, target_whole = view.members(view.whole_at(receipt["row"]))
+    assert isinstance(x, VectorMember) and isinstance(y, VectorMember)
+    assert x.producer == y.producer == IDENTITY
+    assert x.representation == teaching.SOURCE_CUE and y.representation == teaching.TARGET_CUE
+    assert byte_equal(x.decoded(), cue(raw_source))
+    assert byte_equal(y.decoded(), cue(retained_target))
+    assert byte_equal(source_whole, view.whole_at(left))
+    assert byte_equal(target_whole, view.whole_at(right))
+    assert byte_equal(view.projection_at(receipt["row"]), x.decoded())
+    assert memory.state()["lessons"][0]["related"] == [left, right]
+
+
+def test_restore_rejects_same_seed_and_ordinal_with_different_evidence_payload():
+    first, other = new_teaching(), new_teaching()
+    teach(first)
+    teach(other, target=percept(vector(2)))
+    assert byte_equal(first.mind.memory.whole_at(0), other.mind.memory.whole_at(0))
+    with pytest.raises(ValueError, match="receipt differs"):
+        TeachingMemory.from_state(first.state(), mind=other.mind, identity=IDENTITY)
+
+
+def test_restore_rejects_link_metadata_swapped_from_actual_retained_members():
+    memory = new_teaching()
+    left = memory.mind.admit_encoded(vector(5))
+    right = memory.mind.admit_encoded(vector(6))
+    teach(memory, source_episode=left, target_episode=right)
+    state = memory.state()
+    state["lessons"][0]["related"].reverse()
+    with pytest.raises(ValueError, match="episode reference"):
+        restore_teaching(state, memory.mind.memory.state())
+
+
+def test_restore_preserves_actual_lesson_chronology():
+    memory = new_teaching()
+    teach(memory)
+    teach(memory, lesson_id="second", target=percept(vector(2)))
+    state = memory.state()
+    state["lessons"].reverse()
+    with pytest.raises(ValueError, match="chronological order"):
+        restore_teaching(state, memory.mind.memory.state())
+
+
+def test_replay_uses_exact_cue_bytes_and_reenrolls_before_revocation():
+    original, replayed = new_teaching(), new_teaching()
+    source = percept(vector(0) + 0.27 * vector(3))
+    target = percept(vector(1) - 0.13 * vector(2))
+    teach(original, source=source, target=target, strength=0.7)
+    original.revoke("lesson-one")
+    lesson = replayed.replay_lesson(original, "lesson-one")
+    assert lesson["active"] is True and lesson["strength"] == 0.7
+    for old, new in zip(
+        original.lesson_evidence("lesson-one"), replayed.lesson_evidence("lesson-one"), strict=True
+    ):
+        assert byte_equal(old, new)
+    assert replayed.lesson_reference("lesson-one") == original.lesson_reference("lesson-one")
+    replayed.revoke("lesson-one")
+    assert replayed.state() == original.state()
+
+
+def test_teaching_operations_reject_replaced_common_owner():
+    memory = new_teaching()
+    teach(memory)
+    memory.mind.memory = Memory.from_state(memory.mind.memory.state())
+    for operation in (
+        lambda: memory.lesson_evidence("lesson-one"),
+        lambda: memory.revoke("lesson-one"),
+        lambda: teach(memory, lesson_id="other"),
+        lambda: memory.score(percept(vector(0)), [percept(vector(1))], torch.zeros(1)),
+    ):
+        with pytest.raises(ValueError, match="different learner history"):
+            operation()
 
 
 def test_centered_score_is_batched_and_matches_independent_complex_equations(monkeypatch):
@@ -429,7 +602,7 @@ def test_centered_score_is_batched_and_matches_independent_complex_equations(mon
     raw += 20 * vector(0)
     candidates = [percept(row) for row in raw]
     query = percept(raw[0] + 0.1 * vector(60))
-    memory = TeachingMemory(64, IDENTITY)
+    memory = new_teaching()
     teach(memory, source=candidates[0], target=candidates[1])
     calls, original = [], torch.stack
 

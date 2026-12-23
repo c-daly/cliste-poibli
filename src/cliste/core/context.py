@@ -1,17 +1,16 @@
-"""Cliste's temporal context: one phasor vector of its own size (time_dim), turned by
-the world's ticks and written beside every moment's content, in a block of its own.
+"""Cliste's clock is a phasor vector advanced by the world's ticks.
 
 The context is split into bands (givens.bands). Band b's base phases are uniform in
 [-pi/tau_b, pi/tau_b], so contexts about tau_b ticks apart are unrelated in that band. Bands
-with tau < blend_from are pure clock: they start at phase 0 and only ever turn, so they hold
-exactly the base turned by the ticks since birth. Bands with tau >= blend_from also take in a
-little of each moment's content (the blend), so they convey Cliste's recent experience as well
-as when. Cliste keeps no tick count: the world turns the context, and timing is read by
-comparing contexts.
+start at phase 0 and turn with the clock. New lives advance every band independently of
+content. Historical lives may specify a nonzero blend scale, in which case bands with
+tau >= blend_from also retain their original small content-dependent update.
+Cliste keeps no tick count: the world turns the context, and timing is read by comparing
+contexts.
 
-Content and context have their own dimensions (the trace's two blocks), so neither adds noise
-to the other when Cliste compares them. The blend reads the content's phases at fixed places (a given:
-the first time_dim of a fixed shuffle of the content's dimensions, repeated if time_dim > dim).
+The historical time column still supports existing replay and snapshot readers. The optional
+historical blend reads the content's phases at fixed places (the first time_dim of a fixed
+shuffle of the content's dimensions, repeated if time_dim > dim).
 """
 
 from __future__ import annotations
@@ -78,6 +77,17 @@ class ContextSettings(Protocol):
     def now_from(self) -> int: ...
 
 
+def valid_context_vector(value: torch.Tensor, width: int, dtype: torch.dtype) -> bool:
+    """Check a retained context against the clock and encounter row precisions."""
+    return (
+        isinstance(value, torch.Tensor)
+        and value.layout == torch.strided
+        and value.shape == (width,)
+        and value.dtype == dtype
+        and bool(torch.isfinite(value.to(torch.complex64)).all())
+    )
+
+
 class Context:
     def __init__(
         self,
@@ -113,7 +123,7 @@ class Context:
         if vector is None:
             self._v = torch.ones(n, dtype=torch.complex128, device=self.device)
         else:
-            self._v = vector.to(self.device, torch.complex128).clone()
+            self._v = vector.detach().to(self.device, torch.complex128).clone()
 
     @property
     def vector(self) -> torch.Tensor:
@@ -183,7 +193,9 @@ class Context:
         return when
 
     def blend(self, content: torch.Tensor) -> None:
-        """A moment's content (D = dim) enters the slow bands a little (beta per dimension)."""
+        """Continue a historical content-blended clock when explicitly configured."""
+        if self.givens.blend_scale == 0:
+            return
         x = content.to(self.device, torch.complex128)[self.places]
         x = x / x.abs().clamp_min(1e-12)
         c = self._v + self.beta * x

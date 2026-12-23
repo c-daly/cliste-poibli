@@ -9,9 +9,12 @@ from cliste.codecs.vision import NativeModel
 from cliste.codecs.features import DensePercept, FeatureCodec
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
-from cliste.native.storage import PackedLife
-from cliste.native.versions import PERMISSIONS, CodecTrial, make_trial_manifest
+from cliste.core.snapshot_io import atomic_save
+from cliste.life.visual.perception import create_visual_mind
+from cliste.life.visual.snapshot import restore as restore_visual_mind
+from cliste.codecs.visual_storage import PackedArchive, PackedPerceptCodec
+from cliste.codecs.codec_versions import PERMISSIONS, CodecTrial, make_trial_manifest
+from native_fixtures import replace_visual_record
 import test_native_working_operations as fixtures
 
 codec = fixtures.codec
@@ -21,14 +24,16 @@ picture = fixtures.picture
 
 @pytest.mark.parametrize("bits", [0, 8])
 def test_packed_episode_owns_the_observation_and_exports_independent_values(codec, bits):
-    memory = PackedLife(codec, bits)
+    packer = PackedPerceptCodec(codec, bits)
     observation = codec.encode_dense(picture(3))
-    memory.append(observation)
+    record = packer.pack_record(observation)
+    memory = PackedArchive.from_records(packer, [record])
     original = content_digest(memory.state())
     observation.overview.zero_()
     observation.dimensions.zero_()
     observation.raw.zero_()
-    recalled = memory.dense_percept(memory.episodes[0])
+    record["packed"].zero_()
+    recalled = memory.dense_percept_at(0)
     recalled.overview.zero_()
     recalled.dimensions.zero_()
     recalled.raw.zero_()
@@ -59,22 +64,38 @@ def candidate(codec, tmp_path):
     return saved_variant(codec, tmp_path)
 
 
+def test_single_codec_checkpoint_rejects_changed_history_registry(codec, candidate):
+    mind = create_visual_mind(codec, max_patterns=8)
+    mind.observe(picture(10), acquire=False)
+    history = mind.perception.history
+    history.allowed_identities = (tuple(codec.identity), tuple(candidate.identity))
+    with pytest.raises(ValueError, match="single-codec visual memory registry changed"):
+        mind.state()
+    history.allowed_identities = (tuple(codec.identity),)
+    history.codec = candidate
+    with pytest.raises(ValueError, match="visual history codec differs"):
+        mind.state()
+    history.codec = codec
+    expected = mind.state()
+    assert content_digest(restore_visual_mind(codec, expected).state()) == content_digest(expected)
+
+
 def enable(mind, candidate, **settings):
     manifest = make_trial_manifest(
-        mind.codec,
+        mind.perception.codec,
         candidate,
-        mind.bank.vectors[: mind.bank.n],
-        mind.bank.slots[: mind.bank.n],
+        mind.perception.bank.vectors[: mind.perception.bank.n],
+        mind.perception.bank.slots[: mind.perception.bank.n],
         protocol_sha256="a" * 64,
         **settings,
     )
-    mind.enable_codec_trial(candidate, manifest)
+    mind.perception.enable_codec_trial(candidate, manifest)
     return manifest
 
 
 @pytest.fixture
 def trial(codec, candidate):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe_batch([picture(10), picture(11)])
     enable(mind, candidate)
     return mind
@@ -85,43 +106,42 @@ def presented():
 
 
 def test_default_refuses_candidate_content_and_acquisition(codec, candidate):
-    mind = NativeMind(codec)
+    mind = create_visual_mind(codec)
     foreign = candidate.encode_dense(picture(3))
     with pytest.raises(ValueError, match="codec mismatch"):
-        mind.memory.append(foreign)
+        mind.perception.history.pack_record(foreign)
     with pytest.raises(ValueError, match="unregistered"):
-        mind.codec_for_content(foreign)
+        mind.perception.codec_for_content(foreign)
     with pytest.raises(ValueError, match="explicit codec trial"):
-        mind.select_acquisition("candidate")
+        mind.perception.select_acquisition("candidate")
     with pytest.raises(ValueError, match="namespace"):
         codec.materialize_dense(foreign)
 
 
 def test_trial_intake_preserves_prefix_bank_and_actual_producer(trial, candidate):
     before = trial.state()
-    old_hash = content_digest(before["memory"]["episodes"])
+    old_hash = content_digest(trial.perception.history.episodes)
     bank_hash = content_digest(before["bank"])
     trial.recall_episode(0)
     trial.hold()
     held = content_digest(trial.working.content.state())
-    old_render = trial.render_working().clone()
+    old_render = trial.perception.render_working().clone()
     pixels = picture(34)
-    expected = PackedLife(candidate, 8)
-    expected.append(candidate.encode_dense(pixels))
+    expected = PackedPerceptCodec(candidate, 8).pack_record(candidate.encode_dense(pixels))
     trial.observe(pixels, ticks=173)
-    assert content_digest(trial.memory.episodes[:2]) == old_hash
+    assert content_digest(trial.perception.history.episodes[:2]) == old_hash
     assert content_digest(trial.state()["bank"]) == bank_hash
     assert content_digest(trial.working.content.state()) == held
-    assert byte_equal(old_render, trial.render_working())
-    assert content_digest(trial.memory.episodes[2]) == content_digest(expected.episodes[0])
-    assert trial.last_observation[0]["new_patterns"] == 0
+    assert byte_equal(old_render, trial.perception.render_working())
+    assert content_digest(trial.perception.history.episodes[2]) == content_digest(expected)
+    assert trial.perception.last_observation[0]["new_patterns"] == 0
     trial.release()
     trial.recall_episode(2)
-    assert trial.codec_for_content(trial.working.content) is candidate
+    assert trial.perception.codec_for_content(trial.working.content) is candidate
     assert trial.working.content.state_sha256 == candidate.identity[0]
     assert trial.working.content.checkpoint_sha256 == candidate.identity[1]
     rendered = candidate.model.decode(candidate.materialize_dense(trial.working.content))
-    assert byte_equal(trial.render_working(), rendered)
+    assert byte_equal(trial.perception.render_working(), rendered)
 
 
 def test_restore_requires_both_versions_and_preserves_active_and_work(trial, candidate):
@@ -129,21 +149,26 @@ def test_restore_requires_both_versions_and_preserves_active_and_work(trial, can
     trial.hold()
     saved = trial.state()
     assert saved["schema"] == 4
-    assert saved["memory"]["schema"] == 2
+    assert saved["memory"]["schema"] == 3
     with pytest.raises(ValueError, match="registered candidate"):
-        NativeMind.from_state(trial.codec, saved)
-    restored = NativeMind.from_state(trial.codec, saved, candidate_codec=candidate)
+        restore_visual_mind(trial.perception.codec, saved)
+    restored = restore_visual_mind(trial.perception.codec, saved, candidate_codec=candidate)
     assert content_digest(restored.state()) == content_digest(saved)
-    assert restored.active_acquisition == "candidate"
-    assert restored.acquisition_codec is candidate
-    assert byte_equal(restored.render_working(), trial.render_working())
-    restored.select_acquisition("original")
+    assert restored.perception.active_acquisition == "candidate"
+    assert restored.perception.acquisition_codec is candidate
+    assert byte_equal(restored.perception.render_working(), trial.perception.render_working())
+    restored.perception.select_acquisition("original")
     restored.release()
     restored.observe(picture(18))
-    assert restored.memory.episodes[-1]["checkpoint_sha256"] == trial.codec.identity[1]
-    assert restored.memory.episodes[-2]["checkpoint_sha256"] == candidate.identity[1]
-    repeated = NativeMind.from_state(trial.codec, restored.state(), candidate_codec=candidate)
-    assert repeated.active_acquisition == "original"
+    assert (
+        restored.perception.history.episodes[-1]["checkpoint_sha256"]
+        == trial.perception.codec.identity[1]
+    )
+    assert restored.perception.history.episodes[-2]["checkpoint_sha256"] == candidate.identity[1]
+    repeated = restore_visual_mind(
+        trial.perception.codec, restored.state(), candidate_codec=candidate
+    )
+    assert repeated.perception.active_acquisition == "original"
     assert content_digest(repeated.state()) == content_digest(restored.state())
 
 
@@ -151,70 +176,70 @@ def test_audio_and_codec_trial_are_incompatible_in_both_orders(codec, candidate)
     from test_native_audio import audio_codec
 
     config = audio_codec().configuration()
-    mind = NativeMind(codec, max_patterns=8)
-    mind.enable_audio(config)
+    mind = create_visual_mind(codec, max_patterns=8)
+    mind.perception.enable_audio(config)
     original = content_digest(mind.state())
     with pytest.raises(ValueError, match="audio"):
         enable(mind, candidate)
     assert content_digest(mind.state()) == original
-    assert content_digest(NativeMind.from_state(codec, mind.state()).state()) == original
+    assert content_digest(restore_visual_mind(codec, mind.state()).state()) == original
 
-    other = NativeMind(codec, max_patterns=8)
+    other = create_visual_mind(codec, max_patterns=8)
     enable(other, candidate)
     with pytest.raises(ValueError, match="audio"):
-        other.enable_audio(config)
+        other.perception.enable_audio(config)
 
 
 def test_empty_trial_can_round_trip(codec, candidate):
-    mind = NativeMind(codec)
+    mind = create_visual_mind(codec)
     enable(mind, candidate)
-    restored = NativeMind.from_state(codec, mind.state(), candidate_codec=candidate)
+    restored = restore_visual_mind(codec, mind.state(), candidate_codec=candidate)
     assert restored.size == 0 and restored.working is None
 
 
 def test_packed_memory_round_trip_requires_explicit_registry(trial, tmp_path):
     trial.observe(picture(5))
     path = tmp_path / "mixed-memory.pt"
-    digest = trial.memory.save(path)
+    digest = atomic_save(path, trial.perception.history.state())
     with pytest.raises(ValueError, match="namespace/schema"):
-        PackedLife.load(path, trial.codec, expected_sha256=digest)
-    restored = PackedLife.load(
+        PackedArchive.load(path, trial.perception.codec, expected_sha256=digest)
+    restored = PackedArchive.load(
         path,
-        trial.codec,
+        trial.perception.codec,
         expected_sha256=digest,
-        allowed_identities=trial.memory.allowed_identities,
+        allowed_identities=trial.perception.history.allowed_identities,
     )
-    assert content_digest(restored.state()) == content_digest(trial.memory.state())
+    assert content_digest(restored.state()) == content_digest(trial.perception.history.state())
 
 
 @pytest.mark.parametrize("key", ["lift.bias", "context.weight", "places", "trunk.0.1.running_mean"])
 def test_pair_refuses_changed_nonencoder_tensors(codec, tmp_path, key):
     bad = saved_variant(codec, tmp_path, key)
-    mind = NativeMind(codec)
+    mind = create_visual_mind(codec)
     with pytest.raises(ValueError, match="only actual encoder"):
         enable(mind, bad)
-    assert mind.codec_trial_manifest is None
+    assert mind.perception.codec_trial_manifest is None
 
 
 @pytest.mark.parametrize("field,value", [("scale", 3.0), ("source_sha256", "b" * 64)])
 def test_pair_refuses_changed_fixed_metadata(codec, tmp_path, field, value):
     bad = saved_variant(codec, tmp_path, **{field: value})
     with pytest.raises(ValueError, match="fixed convention"):
-        enable(NativeMind(codec), bad)
+        enable(create_visual_mind(codec), bad)
 
 
 def test_pair_refuses_same_weights_and_mutable_models(codec, tmp_path, candidate):
     same = saved_variant(codec, tmp_path, None)
     with pytest.raises(ValueError, match="only actual encoder|distinct producer"):
-        enable(NativeMind(codec), same)
+        enable(create_visual_mind(codec), same)
     candidate.model._net.train()
     with pytest.raises(RuntimeError, match="evaluation mode"):
-        enable(NativeMind(codec), candidate)
+        enable(create_visual_mind(codec), candidate)
 
 
 @pytest.mark.parametrize("damage", ["original", "candidate", "protocol", "permission", "bank"])
 def test_manifest_tampering_is_refused(trial, candidate, damage):
-    manifest = trial.codec_trial_manifest
+    manifest = trial.perception.codec_trial_manifest
     if damage in ("original", "candidate"):
         manifest[damage][0] = "b" * 64
     elif damage == "protocol":
@@ -224,23 +249,23 @@ def test_manifest_tampering_is_refused(trial, candidate, damage):
     else:
         manifest["frozen_bank"]["producer"] = list(candidate.identity)
     with pytest.raises(ValueError):
-        CodecTrial(trial.codec, candidate, manifest)
+        CodecTrial(trial.perception.codec, candidate, manifest)
 
 
 def test_manifest_is_owned_and_third_version_refused(trial, candidate):
-    manifest = trial.codec_trial_manifest
+    manifest = trial.perception.codec_trial_manifest
     manifest["permissions"].clear()
-    assert trial.codec_trial_manifest["permissions"]
+    assert trial.perception.codec_trial_manifest["permissions"]
     with pytest.raises(ValueError, match="already registered"):
-        trial.enable_codec_trial(candidate, manifest)
+        trial.perception.enable_codec_trial(candidate, manifest)
     with pytest.raises(ValueError, match="original or candidate"):
-        trial.select_acquisition("third")
+        trial.perception.select_acquisition("third")
 
 
 def test_trial_rejects_unregistered_query_codec(trial, tmp_path):
-    third = saved_variant(trial.codec, tmp_path, "local.weight", name="third")
+    third = saved_variant(trial.perception.codec, tmp_path, "local.weight", name="third")
     with pytest.raises(ValueError, match="unregistered"):
-        trial.search_query(*presented(), diagnostic_codec=third)
+        trial.perception.search_query(*presented(), diagnostic_codec=third)
 
 
 @pytest.mark.parametrize("change", ["grad", "configuration", "weights", "training"])
@@ -259,75 +284,84 @@ def test_registered_candidate_cannot_be_mutated(trial, candidate, change):
 
 @pytest.mark.parametrize("cap", [0, 1 << 20])
 def test_producer_mutation_invalidates_saved_search_and_cached_content(trial, candidate, cap):
-    trial.configure_recall_cache(cap)
-    search = trial.search_query(*presented())
+    trial.perception.configure_recall_cache(cap)
+    search = trial.perception.search_query(*presented())
+    cached = trial.perception.recall_cache_info()["records"]
     before = trial.working
-    record = trial.memory.episodes[0]
+    record = trial.perception.history.episodes[0]
     record["state_sha256"], record["checkpoint_sha256"] = candidate.identity
+    replace_visual_record(trial, 0, record)
     with pytest.raises(ValueError, match="current retained memory"):
-        trial.apply_query(search)
+        trial.perception.apply_query(search)
     assert trial.working is before
-    trial.search_query(*presented())
+    trial.perception.search_query(*presented())
     if cap:
-        assert trial.recall_cache_info()["invalidations"] == 1
+        assert cached > 0
+        assert trial.perception.recall_cache_info()["invalidations"] == cached
 
 
 @pytest.mark.parametrize("cap", [0, 1 << 20])
 def test_acquisition_switch_invalidates_search_even_if_switched_back(trial, cap):
-    trial.configure_recall_cache(cap)
-    search = trial.search_query(*presented())
-    trial.select_acquisition("original")
-    trial.select_acquisition("candidate")
+    trial.perception.configure_recall_cache(cap)
+    search = trial.perception.search_query(*presented())
+    trial.perception.select_acquisition("original")
+    trial.perception.select_acquisition("candidate")
     with pytest.raises(ValueError, match="current retained memory"):
-        trial.apply_query(search)
-    assert trial.recall_cache_info()["payload_bytes"] == 0
+        trial.perception.apply_query(search)
+    assert trial.perception.recall_cache_info()["payload_bytes"] == 0
 
 
 def test_unknown_producer_and_memory_registry_refused(trial, candidate):
     saved = trial.state()
-    saved["memory"]["episodes"][0]["state_sha256"] = "c" * 64
+    history = saved["memory"]["history"]
+    inner = history["state"]
+    root = inner["occurrences"][0]
+    for slot in inner["links"][root]:
+        member = inner["typed"][slot]
+        member["producer"] = (member["producer"][0], "c" * 64)
+    history["digest"] = content_digest(inner)
     with pytest.raises(ValueError, match="codec mismatch"):
-        NativeMind.from_state(trial.codec, saved, candidate_codec=candidate)
+        restore_visual_mind(trial.perception.codec, saved, candidate_codec=candidate)
     saved = trial.state()
-    saved["memory"]["allowed_identities"] = (trial.codec.identity, ("c" * 64, "d" * 64))
+    saved["memory"]["allowed_identities"] = (trial.perception.codec.identity, ("c" * 64, "d" * 64))
     with pytest.raises(ValueError, match="registry"):
-        NativeMind.from_state(trial.codec, saved, candidate_codec=candidate)
+        restore_visual_mind(trial.perception.codec, saved, candidate_codec=candidate)
 
 
 def test_bank_freeze_also_applies_to_unsaturated_bank(codec, candidate):
-    mind = NativeMind(codec, max_patterns=64)
+    mind = create_visual_mind(codec, max_patterns=64)
     enable(mind, candidate)
     mind.observe(picture(91))
-    assert mind.bank.n == 0
-    assert mind.last_observation[0]["new_patterns"] == 0
-    assert mind.last_observation[0]["unmatched_features"] > 0
+    assert mind.perception.bank.n == 0
+    assert mind.perception.last_observation[0]["new_patterns"] == 0
+    assert mind.perception.last_observation[0]["unmatched_features"] > 0
 
 
 @pytest.mark.parametrize("how", ["vectors", "slots", "count"])
 def test_frozen_bank_mutation_refused_on_admission_and_save(trial, how):
     if how == "count":
-        trial.bank.n -= 1
+        trial.perception.bank.n -= 1
     elif how == "slots":
-        trial.bank.slots[0] = (trial.bank.slots[0] + 1) % 64
+        trial.perception.bank.slots[0] = (trial.perception.bank.slots[0] + 1) % 64
     else:
-        trial.bank.vectors[0].neg_()
+        trial.perception.bank.vectors[0].neg_()
     with pytest.raises(ValueError, match="frozen original"):
         trial.observe(picture(75))
     with pytest.raises(ValueError, match="frozen original"):
         trial.state()
     with pytest.raises(ValueError, match="frozen original"):
-        trial.search_query(*presented())
+        trial.perception.search_query(*presented())
 
 
 def test_optional_candidate_readout_permission_does_not_widen_original(codec, candidate):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe(picture(1))
     enable(mind, candidate, permissions=PERMISSIONS - {"candidate_readout"})
-    mind.require_trial_permission("candidate_readout", mind.working.content)
+    mind.perception.require_trial_permission("candidate_readout", mind.working.content)
     mind.observe(picture(2))
     with pytest.raises(ValueError, match="does not permit"):
-        mind.require_trial_permission("candidate_readout", mind.working.content)
+        mind.perception.require_trial_permission("candidate_readout", mind.working.content)
     unknown = DensePercept(**deepcopy(mind.working.content.state()))
     unknown.checkpoint_sha256 = "f" * 64
     with pytest.raises(ValueError, match="unregistered"):
-        mind.require_trial_permission("candidate_readout", unknown)
+        mind.perception.require_trial_permission("candidate_readout", unknown)

@@ -2,6 +2,8 @@
 
 The component library `cliste-codecs` translates signals into vector representations and provides readback operations where the representation supports them. Signal types, tensor layouts, calibration, coordinate conventions and model weights are codec-specific. The core memory API accepts the resulting finite complex vectors without requiring a sensor registry.
 
+New operational representations use 2,048 coordinates. Select compatible learned model checkpoints at that width. Explicit width parameters support numerical tests and historical data.
+
 ## Digital text
 
 ```python
@@ -28,7 +30,7 @@ The fixed image and sound encodings can provide multiple independent parts to on
 ## Geometry and motion
 
 - [`encode_scan` and `decode_scan`](../src/cliste/codecs/lidar.py) encode planar range measurements and reconstruct using the supplied `ScanGeometry`. Its geometry identifies beam count, angular spacing and valid range.
-- [`TrackPairs`](../src/cliste/codecs/track_pairs.py) retains a common representation for track commands and measured transitions. A caller supplies the observations and is responsible for physical execution and verification.
+- [`TrackPairs`](../src/cliste/codecs/track_pairs.py) provides a representation for track commands and measured transitions. [`TrackMotion`](../src/cliste/life/track_motion.py) admits the actual motion, action and available measured consequence into common Memory and derives selection evidence from those encounters. A caller supplies the observations and is responsible for physical execution and verification.
 - [`offered`](../src/cliste/boundary.py) matches returned experience members against a caller-supplied set of alternatives.
 
 Use the matching codec on both sides of storage and recall. The codecs do not make a physical action safe or establish that an unfamiliar observation will be interpreted correctly.

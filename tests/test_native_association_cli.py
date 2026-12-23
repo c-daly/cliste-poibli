@@ -6,7 +6,8 @@ from PIL import Image
 import pytest
 import torch
 
-from cliste.native import cli, persistence
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
 from cliste.codecs.features import DensePercept
 from cliste.core.tensors import content_digest
 from cliste.core.snapshot_io import digest
@@ -43,7 +44,7 @@ def home_files(home):
 def test_unseen_native_input_returns_associations_without_changing_home(
     tmp_path, codec, monkeypatch, capsys, aggregation
 ):
-    from cliste.native import association
+    from cliste.life.visual import association
 
     home, snapshot, path = populated(tmp_path, codec)
     before = home_files(home)
@@ -77,7 +78,7 @@ def test_unseen_native_input_returns_associations_without_changing_home(
 
 @pytest.mark.parametrize("aggregation", ["max", "mean", "heterogeneity"])
 def test_export_is_reusable_vectors_and_actual_native_decodes(tmp_path, codec, capsys, aggregation):
-    from cliste.native.association import associate_image
+    from cliste.life.visual.association import associate_image
     from cliste.life.media import load_native_image as load_image
 
     home, snapshot, path = populated(tmp_path, codec)
@@ -111,7 +112,7 @@ def test_export_is_reusable_vectors_and_actual_native_decodes(tmp_path, codec, c
     for saved, image, match in zip(state["contents"], result["images"], expected.matches):
         assert content_digest(saved) == content_digest(match.content.state())
         content = DensePercept(**saved)
-        retained_codec = mind.codec_for_content(content)
+        retained_codec = mind.perception.codec_for_content(content)
         pixels = retained_codec.model.decode(retained_codec.materialize_dense(content))
         expected_pixels = pixels.clamp(0, 1).mul(255).round().to(torch.uint8).cpu()
         assert torch.equal(load_image(image["path"]), expected_pixels)

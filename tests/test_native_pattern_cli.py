@@ -6,11 +6,12 @@ from PIL import Image
 import pytest
 import torch
 
-from cliste.native import cli, persistence
+from cliste.life.visual import cli
+from cliste.life.visual import persistence
 from cliste.codecs.features import DensePercept
 from cliste.core.tensors import content_digest
 from cliste.life.media import load_native_image as load_image
-from cliste.native.mind import NativeMind
+from cliste.life.visual.perception import VisualPerception
 from cliste.core.snapshot_io import digest
 from test_native_association_cli import home_files, populated
 from test_native_working_operations import codec, execution, picture  # noqa: F401
@@ -22,7 +23,7 @@ def acquired(tmp_path, codec):
     home = tmp_path / "life"
     checkpoint = tmp_path / "codec.pt"
     mind, _, _ = persistence.birth(home, checkpoint, digest(checkpoint), max_patterns=32)
-    mind.enable_recurrence()
+    mind.perception.enable_recurrence()
     pixels = picture(7, 81, 93)
     mind.observe_batch([pixels, pixels])
     mind.recall_episode(0)
@@ -41,7 +42,7 @@ def test_explicit_enable_preserves_old_life_and_survives_restart(tmp_path, codec
     assert json.loads(capsys.readouterr().out) == result
     after, _, name = persistence.load(home)
     assert content_digest(after.state()["base"]) == frozen
-    assert after.recurrence is not None and not after.recurrence.occurrences
+    assert after.perception.recurrence is not None and not after.perception.recurrence.occurrences
     assert result["earlier_memories_without_occurrences"] == 2
     assert result["snapshot"] == name
     files = home_files(home)
@@ -63,7 +64,7 @@ def test_query_preserves_snapshot_and_keeps_ordinary_results(
     monkeypatch.setattr(persistence, "save", cannot_save)
     monkeypatch.setattr(persistence, "require_writable", cannot_save)
     if not slow:
-        monkeypatch.setattr(NativeMind, "associate_recurrence_alignment", cannot_save)
+        monkeypatch.setattr(VisualPerception, "associate_recurrence_alignment", cannot_save)
     arguments = ["--home", str(home), "associate-patterns", str(query), "--count", "1"]
     if slow:
         arguments.append("--sampling-search")
@@ -106,9 +107,11 @@ def test_export_contains_actual_vectors_and_decodes_without_changing_home(tmp_pa
         saved["episodes"], saved["contents"], result["images"], strict=True
     ):
         content = DensePercept(**raw)
-        expected = mind.memory.dense_percept(mind.memory.episodes[episode])
+        expected = mind.perception.history.dense_percept(mind.perception.history.episodes[episode])
         assert content_digest(content.state()) == content_digest(expected.state())
-        decoded = mind.codec.model.decode(mind.codec.materialize_dense(expected))
+        decoded = mind.perception.codec.model.decode(
+            mind.perception.codec.materialize_dense(expected)
+        )
         assert torch.equal(
             load_image(image["path"]), decoded.clamp(0, 1).mul(255).round().to(torch.uint8)
         )
@@ -184,7 +187,7 @@ def test_export_keeps_supported_direct_association_with_negative_score(
             arrangements=dict(status="insufficient_support", scores=[]),
         )
 
-    monkeypatch.setattr(NativeMind, "associate_recurrence", ranked)
+    monkeypatch.setattr(VisualPerception, "associate_recurrence", ranked)
     output = tmp_path / "negative"
     result = cli.main(
         ["--home", str(home), "associate-patterns", str(query), "--output", str(output)]

@@ -6,10 +6,13 @@ import json
 import pytest
 import torch
 
-from cliste.native import scene
+from native_fixtures import install_visual_records
+
+from cliste.life.visual import scene
 from cliste.core.tensors import byte_equal
 from cliste.core.tensors import content_digest
-from cliste.native.mind import NativeMind
+from cliste.life.visual.perception import create_visual_mind
+from cliste.life.visual.snapshot import restore as restore_visual_mind
 from cliste.codecs.representation import extract_regions, region_origins
 from cliste.core.packing import quantize
 from test_native_working_operations import codec, execution, picture  # noqa: F401
@@ -24,13 +27,13 @@ def nonworking(mind):
 def test_real_scene_recall_installs_original_content_and_preserves_retained_state(codec):
     pixels = picture(41, 177, 225)
     visibility = torch.ones_like(pixels, dtype=torch.bool)
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe(pixels)
     mind.recall_episode(0)
     content = content_digest(mind.working.content.state())
     before = nonworking(mind)
-    mind.configure_recall_cache(1024**2)
-    result = mind.query_scene(pixels, visibility)
+    mind.perception.configure_recall_cache(1024**2)
+    result = mind.perception.query_scene(pixels, visibility)
     assert result["status"] == "accepted" and result["episode"] == 0
     assert result["translation"] == [0, 0]
     assert min(result["components"]) > 0.99
@@ -38,11 +41,11 @@ def test_real_scene_recall_installs_original_content_and_preserves_retained_stat
     assert len(result["independent"]) == result["selected_field_count"]
     assert content_digest(mind.working.content.state()) == content
     assert mind.working_origin == "recalled" and nonworking(mind) == before
-    assert mind.recall_cache_info()["fingerprint_calls"] == 2
-    assert mind.last_query_vector is None
+    assert mind.perception.recall_cache_info()["fingerprint_calls"] == 2
+    assert mind.perception.last_query_vector is None
     json.dumps(result, allow_nan=False)
-    restored = NativeMind.from_state(codec, mind.state())
-    assert byte_equal(restored.render_working(), mind.render_working())
+    restored = restore_visual_mind(codec, mind.state())
+    assert byte_equal(restored.perception.render_working(), mind.perception.render_working())
 
 
 def test_joint_consistency_resolves_two_individually_ambiguous_fields(codec, monkeypatch):
@@ -54,27 +57,29 @@ def test_joint_consistency_resolves_two_individually_ambiguous_fields(codec, mon
     places = [
         int((origins == torch.tensor(field["origin"])).all(1).nonzero()[0]) for field in fields
     ]
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe_batch([picture(seed, 80, 176) for seed in (1, 2, 3)])
     # Analytic encoder vectors isolate evidence combination; all storage, scans,
     # quantization, candidate competition and working materialization remain real.
     vectors = torch.eye(codec.dim, dtype=torch.complex64)[:3]
-    for episode, record in enumerate(mind.memory.episodes):
+    records = mind.perception.history.episodes
+    for episode, record in enumerate(records):
         raw = vectors[2].repeat(len(origins), 1)
         if episode in (0, 1):
             raw[places[0]] = vectors[0]
         if episode in (0, 2):
             raw[places[1]] = vectors[1]
         record["packed"], record["scales"] = quantize(raw, 8)
-    encode = mind._encode_query
+    install_visual_records(mind, records)
+    encode = mind.perception._encode_query
     sequence = iter(vectors[:2])
 
     def analytic(*args):
         _, info = encode(*args)
         return next(sequence), info
 
-    monkeypatch.setattr(mind, "_encode_query", analytic)
-    result = mind.query_scene(pixels, visible, max_fields=2)
+    monkeypatch.setattr(mind.perception, "_encode_query", analytic)
+    result = mind.perception.query_scene(pixels, visible, max_fields=2)
     assert [row["status"] for row in result["independent"]] == ["ambiguous", "ambiguous"]
     assert result["status"] == "accepted" and result["episode"] == 0
     assert result["top_score"] == 1 and result["components"] == [1, 1]
@@ -101,31 +106,36 @@ def test_hidden_pixels_do_not_change_field_selection_or_scene_answer(codec):
     pixels = picture(61, 192, 240)
     visible = torch.ones_like(pixels, dtype=torch.bool)
     visible[:, 70:120, 60:180] = False
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe(pixels)
     before = nonworking(mind)
-    result = mind.query_scene(pixels, visible)
-    changed = mind.query_scene(pixels.masked_fill(~visible, 255), visible)
+    result = mind.perception.query_scene(pixels, visible)
+    changed = mind.perception.query_scene(pixels.masked_fill(~visible, 255), visible)
     assert changed == result and nonworking(mind) == before
 
 
 def test_insufficient_empty_and_no_alignment_preserve_working(codec):
     pixels = picture(41, 177, 225)
     visible = torch.ones_like(pixels, dtype=torch.bool)
-    empty = NativeMind(codec, max_patterns=16)
-    assert empty.query_scene(pixels, visible)["status"] == "empty"
-    mind = NativeMind(codec, max_patterns=16)
+    empty = create_visual_mind(codec, max_patterns=16)
+    assert empty.perception.query_scene(pixels, visible)["status"] == "empty"
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe(picture(1))
     before = content_digest(mind.state())
-    assert mind.query_scene(pixels, torch.zeros_like(visible))["status"] == "insufficient"
-    assert mind.query_scene(picture(1), torch.ones_like(picture(1)))["status"] == "insufficient"
-    assert mind.query_scene(pixels, visible)["status"] == "no_alignment"
+    assert (
+        mind.perception.query_scene(pixels, torch.zeros_like(visible))["status"] == "insufficient"
+    )
+    assert (
+        mind.perception.query_scene(picture(1), torch.ones_like(picture(1)))["status"]
+        == "insufficient"
+    )
+    assert mind.perception.query_scene(pixels, visible)["status"] == "no_alignment"
     assert content_digest(mind.state()) == before
 
 
 @pytest.mark.parametrize("bad", ["fractional", "channels", "shape", "type", "max_fields"])
 def test_invalid_scene_input_does_not_change_memory(codec, bad):
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     pixels = picture(13, 128, 192)
     mask = torch.ones_like(pixels)
     settings = {}
@@ -141,7 +151,7 @@ def test_invalid_scene_input_does_not_change_memory(codec, bad):
         settings["max_fields"] = 5
     before = content_digest(mind.state())
     with pytest.raises(ValueError):
-        mind.query_scene(pixels, mask, **settings)
+        mind.perception.query_scene(pixels, mask, **settings)
     assert content_digest(mind.state()) == before
 
 
@@ -168,53 +178,52 @@ def test_strong_field_cannot_override_another_fields_clear_alternative():
         scene._decision([first, second])
 
 
-@pytest.mark.parametrize("mutation", ["alias", "record"])
+@pytest.mark.parametrize("mutation", ["append", "owner"])
 def test_closing_fingerprint_rejects_changes_before_working_install(codec, monkeypatch, mutation):
     pixels = picture(41, 177, 225)
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe(pixels)
     before = content_digest(mind.working.content.state())
     original = scene._scan_episode
 
     def disturbed(*args):
         result = original(*args)
-        if mutation == "alias":
-            alias = mind.memory.episodes[0]["packed"].numpy()
-            alias.flat[0] = int(alias.flat[0]) ^ 1
+        if mutation == "append":
+            mind.perception.history.append_records([mind.perception.history.record_at(0)])
         else:
-            mind.memory.episodes[0] = deepcopy(mind.memory.episodes[0])
+            install_visual_records(mind, mind.perception.history.episodes)
         return result
 
     monkeypatch.setattr(scene, "_scan_episode", disturbed)
     with pytest.raises(ValueError, match="changed during scene"):
-        mind.query_scene(pixels, torch.ones_like(pixels))
+        mind.perception.query_scene(pixels, torch.ones_like(pixels))
     assert content_digest(mind.working.content.state()) == before
-    assert mind.last_query_vector is None
+    assert mind.perception.last_query_vector is None
 
 
 def test_native_resource_bound_rejects_before_encoding(codec, monkeypatch):
     pixels = picture(41, 177, 225)
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     monkeypatch.setattr(codec.model, "max_pixels", 100)
     with pytest.raises(ValueError, match="budgets"):
-        mind.query_scene(pixels, torch.ones_like(pixels))
-    assert mind.recall_cache_info()["fingerprint_calls"] == 0
+        mind.perception.query_scene(pixels, torch.ones_like(pixels))
+    assert mind.perception.recall_cache_info()["fingerprint_calls"] == 0
 
 
 def test_independent_comparators_match_ordinary_queries_without_repeated_scans(codec):
     pixels = picture(41, 177, 225)
-    mind = NativeMind(codec, max_patterns=16)
+    mind = create_visual_mind(codec, max_patterns=16)
     mind.observe_batch([pixels, picture(42, 177, 225)])
-    clone = NativeMind.from_state(codec, mind.state())
+    clone = restore_visual_mind(codec, mind.state())
     visible = torch.ones_like(pixels, dtype=torch.bool)
-    result = mind.query_scene(pixels, visible)
+    result = mind.perception.query_scene(pixels, visible)
     origins = torch.tensor([field["origin"] for field in result["fields"]])
     for comparison, field, mask in zip(
         result["independent"],
         extract_regions(pixels, origins)[0],
         extract_regions(visible.byte(), origins)[0].bool(),
     ):
-        expected = clone.query(field, mask)
+        expected = clone.perception.query(field, mask)
         assert comparison["scores"] == pytest.approx(expected["scores"], abs=3e-6)
         assert comparison["regions"] == expected["regions"]
         assert all(comparison[key] == expected[key] for key in ("status", "candidate", "episode"))
@@ -222,11 +231,11 @@ def test_independent_comparators_match_ordinary_queries_without_repeated_scans(c
 
 def test_cached_scan_spans_more_than_256_regions_without_payload_mismatch(codec):
     pixels = picture(41, 880, 880)
-    mind = NativeMind(codec, max_patterns=2)
+    mind = create_visual_mind(codec, max_patterns=2)
     mind.observe(pixels)
-    assert len(mind.memory.episodes[0]["packed"]) > 256
-    mind.configure_recall_cache(1024**2)
-    before = mind.query_scene(pixels, torch.ones_like(pixels), max_fields=2)
-    assert mind.recall_cache_info()["chunks"] >= 2
-    repeated = mind.query_scene(pixels, torch.ones_like(pixels), max_fields=2)
+    assert len(mind.perception.history.episodes[0]["packed"]) > 256
+    mind.perception.configure_recall_cache(1024**2)
+    before = mind.perception.query_scene(pixels, torch.ones_like(pixels), max_fields=2)
+    assert mind.perception.recall_cache_info()["chunks"] >= 2
+    repeated = mind.perception.query_scene(pixels, torch.ones_like(pixels), max_fields=2)
     assert repeated == before and repeated["status"] == "accepted"

@@ -178,7 +178,7 @@ def chain_steps(
     by when they were. From the second pass, a moment's fit is its content's fit and its
     context's fit (weighted chain_time_weight), averaged. Returns each pass's content blend,
     recalled moments and strength (its best fit)."""
-    bank, times = mind.episodes._content, mind.episodes._contexts
+    bank, times = mind.episodes._trace_rows()
     if len(bank) == 0:
         raise NothingToRecall("Cliste has no memories yet")
     lam = mind.givens.chain_time_weight
@@ -244,12 +244,16 @@ def associate(
     The cue meets Cliste's memories' content blocks; their contexts are kept apart, so time adds no
     noise. A weak "now" term (iteration 3), from the context blocks, favours the stretch of
     life Cliste is in; chain > 1 adds passes of chained recall, reported in Response.chained."""
-    from cliste.core.recall import now_logits
+    from cliste.core.recall import _now_logits
 
     if len(cue_sensors) == 0:
         raise ValueError("a cue needs at least one patch")
     own = bank is None
-    bank = mind.episodes._content if bank is None else bank.to(mind.device)
+    if bank is None:
+        bank, times = mind.episodes._trace_rows()
+    else:
+        bank = bank.to(mind.device)
+        times = mind.episodes._contexts
     if len(bank) == 0:
         raise NothingToRecall("Cliste has no memories yet")
     device = mind.device
@@ -257,8 +261,8 @@ def associate(
     codes = mind.encoder.encode(cue_pixels, cue_sensors)
     # The now term reads the corresponding context blocks when the content bank
     # contains the same number of moments.
-    aligned = len(bank) == mind.episodes.size
-    prior = now_logits(mind, now_gamma, now_from) if (now and aligned) else None
+    aligned = len(bank) == len(times)
+    prior = _now_logits(mind, times, now_gamma, now_from) if (now and aligned) else None
     match = (bank @ codes.sum(0).conj()).real / (mind.givens.dim * len(cue_sensors))
     if prior is not None:
         match = match + prior / beta

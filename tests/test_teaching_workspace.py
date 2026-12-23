@@ -19,9 +19,9 @@ from cliste.codecs.perception import configure_perceptual_execution
 from cliste.core.tensors import content_digest
 from cliste.codecs.vision import NativeModel, _NativeNet
 from cliste.codecs.features import FeatureCodec
-from cliste.native.references import content_reference
-from cliste.native.teaching import TeachingMemory
-from cliste.native.teaching_workspace import TeachingWorkspace
+from cliste.codecs.visual_references import content_reference
+from cliste.life.teaching import TeachingMemory
+from cliste.life.teaching_workspace import TeachingWorkspace
 from cliste.viewer import teaching as viewer
 from perception_reference import checkpoint_state
 from test_native_lidar import scan as lidar_scan
@@ -42,7 +42,7 @@ def _finished_import(client, identifier):
 
 
 def test_url_import_http_retains_pixels_and_requires_explicit_learning(workspace, monkeypatch):
-    from cliste.native import media_sources
+    from cliste.life import media_sources
 
     data = image_bytes(42)
     source = "https://example.org/images.zip"
@@ -128,6 +128,14 @@ def test_replay_preserves_lidar_pairs_in_acquisition_order_after_restart(workspa
     workspace.pair_lidar(learner, cards[0], second)
     workspace.teach(learner, cards[1], cards[2])
     before = state_digest(workspace, learner)
+    with workspace._transaction() as db:
+        saved = workspace._load(db, learner)
+        assert saved.cards == [cards[0], cards[1], None, None, cards[2], None]
+        assert saved.mind.size == 6
+        assert saved.mind.perception.history.read_view().eligible_indices == (0, 1, 4)
+    assert workspace.learner(learner)["episodes"] == 3
+    with pytest.raises(KeyError, match="remembered episode"):
+        workspace.memory_image(learner, 2)
 
     reopened = TeachingWorkspace(workspace.root, codec)
     replay = reopened.replay(learner, "Replay scans")["id"]
@@ -233,8 +241,15 @@ def cards(workspace):
 
 def state_digest(workspace, identifier):
     with workspace._transaction() as db:
-        mind, teaching, cards = workspace._load(db, identifier)
-        return content_digest((mind.state(), teaching.state(), cards))
+        learner = workspace._load(db, identifier)
+        return content_digest(
+            (
+                learner.mind.state(),
+                learner.teaching.state(),
+                learner.cards,
+                learner.teaching_sources,
+            )
+        )
 
 
 def database_contents(workspace):
@@ -446,7 +461,16 @@ def test_revocation_restores_baseline_after_restart(workspace, cards, codec):
     assert restarted.learner(learner)["lessons"][0]["active"] is False
 
 
-def test_replay_rejects_unknown_source_encoding_atomically(workspace, cards):
+@pytest.mark.parametrize(
+    "encoding, message",
+    [
+        ("unrecognized-representation", "unknown recorded teaching source encoding"),
+        ("retained_memory", "source encoding differs from retained provenance"),
+    ],
+)
+def test_replay_rejects_unknown_or_changed_source_encoding_atomically(
+    workspace, cards, encoding, message
+):
     learner = workspace.create_learner("Learner")["id"]
     workspace.teach(learner, cards[0], cards[1])
     with workspace._transaction() as db:
@@ -454,36 +478,41 @@ def test_replay_rejects_unknown_source_encoding_atomically(workspace, cards):
             "SELECT sequence,payload FROM events WHERE learner=? AND kind='teach'", (learner,)
         ).fetchone()
         payload = json.loads(row["payload"])
-        payload["lessons"][0]["source_encoding"] = "unrecognized-representation"
+        payload["lessons"][0]["source_encoding"] = encoding
         db.execute(
             "UPDATE events SET payload=? WHERE sequence=?",
             (json.dumps(payload), row["sequence"]),
         )
     before = database_contents(workspace)
-    with pytest.raises(ValueError, match="unknown recorded teaching source encoding"):
+    with pytest.raises(ValueError, match=message):
         workspace.replay(learner, "Must not publish")
     assert database_contents(workspace) == before
 
 
 def test_legacy_raw_lesson_without_source_encoding_replays_exactly(workspace, cards, codec):
     learner = workspace.create_learner("Legacy learner", "broad")["id"]
-    # Reproduce the original saved-state/event contract: the teaching source was
-    # recalled content, raw score space used schema 1, and no encoding field existed.
+    # The earlier event format omitted the source encoding field. The retained
+    # cue and raw scoring rule are replayed from the actual saved evidence.
     with workspace._transaction() as db:
-        mind, _, remembered = workspace._load(db, learner)
+        loaded = workspace._load(db, learner)
+        mind, remembered = loaded.mind, loaded.cards
         source = workspace._remember(db, mind, remembered, cards[0])
         target = workspace._remember(db, mind, remembered, cards[1])
-        teaching = TeachingMemory(codec.dim, codec.identity, exponent=1, score_space="raw")
+        teaching = TeachingMemory(mind, codec.identity, exponent=1, score_space="raw")
         teaching.teach(
-            mind.memory.dense_percept(mind.memory.episodes[source]),
-            mind.memory.dense_percept(mind.memory.episodes[target]),
+            mind.perception.history.dense_percept(mind.perception.history.episodes[source]),
+            mind.perception.history.dense_percept(mind.perception.history.episodes[target]),
             lesson_id="legacy-lesson",
             source_ref=cards[0],
             target_ref=cards[1],
             strength=0.7,
+            source_episode=source,
+            target_episode=target,
         )
-        assert teaching.state()["schema"] == 1 and "score_space" not in teaching.state()
-        workspace._save(db, learner, mind, teaching, remembered)
+        assert teaching.state()["schema"] == 3 and teaching.state()["score_space"] == "raw"
+        loaded.teaching = teaching
+        loaded.teaching_sources["legacy-lesson"] = None
+        workspace._save(db, learner, loaded)
         workspace._event(
             db,
             learner,
@@ -505,8 +534,40 @@ def test_legacy_raw_lesson_without_source_encoding_replays_exactly(workspace, ca
     assert state_digest(workspace, replay) == expected_state
     assert workspace.learner(learner) == expected_history
     with workspace._transaction() as db:
-        _, restored, _ = workspace._load(db, replay)
-        assert restored.score_space == "raw" and restored.state()["schema"] == 1
+        restored = workspace._load(db, replay).teaching
+        assert restored.score_space == "raw" and restored.state()["schema"] == 3
+
+
+def test_replay_rejects_an_omitted_later_visual_encounter(workspace, cards):
+    learner = workspace.create_learner("Learner")["id"]
+    workspace.teach(learner, cards[0], cards[1])
+    workspace.remember(learner, cards[2])
+    with workspace._transaction() as db:
+        db.execute("DELETE FROM events WHERE learner=? AND kind='remember'", (learner,))
+    before = database_contents(workspace)
+    with pytest.raises(ValueError, match="incomplete or inconsistent visual replay history"):
+        workspace.replay(learner, "Must not publish")
+    assert database_contents(workspace) == before
+
+
+@pytest.mark.parametrize("component", ["teaching", "grounding"])
+def test_publication_rejects_learning_component_owned_by_another_mind(workspace, codec, component):
+    from cliste.life.grounding import GroundingMemory
+    from cliste.life.visual.perception import create_visual_mind
+
+    learner = workspace.create_learner("Learner")["id"]
+    before = database_contents(workspace)
+    with pytest.raises(ValueError, match="learning components must belong to the saved learner"):
+        with workspace._transaction() as db:
+            loaded = workspace._load(db, learner)
+            other = create_visual_mind(codec)
+            if component == "teaching":
+                loaded.teaching = TeachingMemory(other, codec.identity)
+            else:
+                loaded.grounding = GroundingMemory(other, codec.identity)
+                loaded.grounding_details = dict(reader_sha256="a" * 64, lessons=[])
+            workspace._save(db, learner, loaded)
+    assert database_contents(workspace) == before
 
 
 @pytest.mark.parametrize("failure_point", ["_save", "_event"])

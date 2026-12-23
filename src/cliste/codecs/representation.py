@@ -11,18 +11,13 @@ import torch
 import torch.nn.functional as F
 
 from cliste.core.snapshot_io import atomic_save as atomic_save, digest as digest
+from cliste.core.tensors import valid_digest as valid_digest
 from cliste.core.vsa import bind, coordinate_key
 
 CORE, HALO, STRIDE = 64, 8, 48
 FORMAT = "cliste-native-regions-v1"
 DEFAULT_MAX_PIXELS = 16_777_216
 DEFAULT_MAX_VECTOR_BYTES = 1 << 30
-
-
-def valid_digest(value: object) -> bool:
-    return (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-    )
 
 
 def region_count(height: int, width: int) -> int:

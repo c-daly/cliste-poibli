@@ -10,9 +10,9 @@ import pytest
 import torch
 
 from cliste.core.tensors import content_digest
-from cliste.native.integration import PerceptualMemory, open_perceptual_memory
-from cliste.native.teaching import compare_percepts, cue
-from cliste.native.teaching_workspace import TeachingWorkspace
+from cliste.life.integration import PerceptualMemory, open_perceptual_memory
+from cliste.life.teaching import compare_percepts, cue
+from cliste.life.teaching_workspace import TeachingWorkspace
 from test_teaching_workspace import (  # noqa: F401
     codec,
     database_contents,
@@ -106,10 +106,18 @@ def test_retained_compare_recall_render_teach_work_without_source_pixels(memory,
     taught = restarted.teach(a, b)
     assert taught["lessons"][0]["source_encoding"] == "retained_memory"
     with workspace._transaction() as db:
-        _, teaching, _ = workspace._load(db, learner)
-        lesson = teaching.state()["lessons"][0]
-        assert torch.equal(lesson["source"], cue(source_content))
-        assert torch.equal(lesson["target"], cue(target_content))
+        loaded = workspace._load(db, learner)
+        mind, teaching, cards = loaded.mind, loaded.teaching, loaded.cards
+        lesson_id = taught["lessons"][0]["lesson_id"]
+        source_cue, target_cue = teaching.lesson_evidence(lesson_id)
+        assert torch.equal(source_cue, cue(source_content))
+        assert torch.equal(target_cue, cue(target_content))
+        row = teaching.lesson_reference(lesson_id)["row"]
+        assert (
+            row == 2
+            and cards[row] is None
+            and mind.memory.occurrence_index(mind.memory.whole_at(row)) == row
+        )
     ranked = restarted.associate(a)
     assert any(row["teaching_score"] != 0 for row in ranked["matches"])
     assert all(row["reference"]["kind"] == "memory" for row in ranked["matches"])
@@ -128,12 +136,16 @@ def test_incoming_teaching_preserves_existing_rule_and_ui_state(memory, codec):
     assert workspace.learner(learner)["episodes"] == 2
     assert len(workspace.learner(learner)["lessons"]) == 2
     with workspace._transaction() as db:
-        mind, teaching, _ = workspace._load(db, learner)
-        assert torch.equal(teaching.state()["lessons"][0]["source"], cue(incoming))
+        loaded = workspace._load(db, learner)
+        mind, teaching = loaded.mind, loaded.teaching
+        source_cue, _ = teaching.lesson_evidence(taught["lessons"][0]["lesson_id"])
+        assert torch.equal(source_cue, cue(incoming))
+        assert mind.size == 4
         expected = content_digest((mind.state(), teaching.state()))
     restarted = TeachingWorkspace(workspace.root, codec)
     with restarted._transaction() as db:
-        mind, teaching, _ = restarted._load(db, learner)
+        loaded = restarted._load(db, learner)
+        mind, teaching = loaded.mind, loaded.teaching
         assert content_digest((mind.state(), teaching.state())) == expected
     assert memory.state()["learner"]["id"] == learner
 

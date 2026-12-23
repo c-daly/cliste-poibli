@@ -11,14 +11,16 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 
-from cliste.core.tensors import content_digest
-from cliste.native.reading import ReadingResult, SequenceCodebook
-from cliste.native.teaching_workspace import TeachingWorkspace
+from cliste.core.tensors import byte_equal, content_digest
+from cliste.life.grounding import GroundingMemory
+from cliste.codecs.visual_reading import ReadingResult, SequenceCodebook
+from cliste.life.teaching_workspace import TeachingWorkspace
 from cliste.viewer.teaching import create_app
 from test_teaching_workspace import (
     database_contents,
     execution,  # noqa: F401
     image_bytes,
+    lidar_scan,
     state_digest,
 )
 from test_teaching_workspace import codec as workspace_codec  # noqa: F401
@@ -26,7 +28,7 @@ from test_teaching_workspace import codec as workspace_codec  # noqa: F401
 
 @pytest.fixture
 def setup(tmp_path, workspace_codec, monkeypatch):  # noqa: F811
-    from cliste.native import reading
+    from cliste.codecs import visual_reading as reading
 
     codec = workspace_codec
 
@@ -83,12 +85,31 @@ def grounding_digest(workspace, learner):
 
 def test_grounding_uses_reader_vectors_and_preserves_association_state(setup):
     workspace, learner, word, scene, _ = setup
-    before = state_digest(workspace, learner)
-    teach_pair(setup)
+    with workspace._transaction() as db:
+        before = workspace._load(db, learner)
+        teaching_before = before.teaching.state()
+        clock_before = before.mind.context.vector.clone()
+    positive, negative = teach_pair(setup)
+    saved_state = state_digest(workspace, learner)
     result = workspace.ground_query(learner, word, scene)
     assert result["status"] == "resolved"
     assert result["scores"][0] > result["scores"][5]
-    assert state_digest(workspace, learner) == before
+    assert state_digest(workspace, learner) == saved_state
+    with workspace._transaction() as db:
+        after = workspace._load(db, learner)
+        assert after.teaching.state() == teaching_before
+        assert after.cards == [None, None] and after.mind.size == 2
+        assert after.mind.working is None
+        assert byte_equal(after.mind.context.vector, clock_before)
+        saved = workspace._grounding_state(db, learner)
+        grounding = GroundingMemory.from_state(
+            saved["memory"], mind=after.mind, identity=workspace.codec.identity
+        )
+        for index, (event, expected) in enumerate(((positive, 1), (negative, -1))):
+            lesson_id = event["lesson"]["lesson_id"]
+            _, vectors, signs = grounding.lesson_evidence(lesson_id)
+            assert signs.tolist() == [expected] and vectors.shape == (1, workspace.codec.dim)
+            assert saved["memory"]["lessons"][index]["evidence"]["row"] == index
     assert workspace.learner(learner)["episodes"] == 0
     assert workspace.learner(learner)["lessons"] == []
     assert result["reading"]["text"] == "striped"
@@ -142,7 +163,7 @@ def test_fork_checkpoint_replay_restart_and_revocation_are_independent(setup):
 
 def test_missing_or_changed_reader_cannot_reinterpret_existing_lessons(setup):
     workspace, learner, word, scene, _ = setup
-    teach_pair(setup)
+    _, negative = teach_pair(setup)
     before = grounding_digest(workspace, learner)
     missing = TeachingWorkspace(workspace.root, workspace.codec)
     assert not missing.learner(learner)["grounding"]["compatible"]
@@ -155,6 +176,73 @@ def test_missing_or_changed_reader_cannot_reinterpret_existing_lessons(setup):
         reopened.ground_query(learner, word, scene)
     reopened.remember(learner, scene)
     assert grounding_digest(workspace, learner) == before
+    retained = state_digest(workspace, learner)
+    missing.ground_revoke(learner, negative["lesson"]["lesson_id"])
+    assert state_digest(workspace, learner) == retained
+    assert missing.learner(learner)["grounding_lessons"] == 1
+
+
+@pytest.mark.parametrize("damage", ["receipt", "polarity", "region", "active"])
+def test_restore_checks_grounding_evidence_and_provenance_before_ordinary_writes(setup, damage):
+    workspace, learner, _, scene, _ = setup
+    teach_pair(setup)
+    with workspace._transaction() as db:
+        revision = db.execute("SELECT head FROM learners WHERE id=?", (learner,)).fetchone()[0]
+        raw = json.loads(
+            db.execute("SELECT data FROM revisions WHERE id=?", (revision,)).fetchone()[0]
+        )
+        grounding = raw["grounding"]
+        if damage == "receipt":
+            grounding["memory"]["lessons"][0]["evidence"]["digest"] = "0" * 64
+        elif damage == "polarity":
+            grounding["lessons"][0]["positive"] = False
+        elif damage == "region":
+            grounding["lessons"][0]["regions"] = [5]
+        else:
+            grounding["lessons"][0]["active"] = False
+        db.execute("UPDATE revisions SET data=? WHERE id=?", (json.dumps(raw), revision))
+
+    before = database_contents(workspace)
+    reopened = TeachingWorkspace(workspace.root, workspace.codec)
+    with pytest.raises(ValueError, match="evidence|grounding"):
+        reopened.remember(learner, scene)
+    assert database_contents(reopened) == before
+
+
+def test_interleaved_grounding_teaching_and_scans_replay_actual_evidence_without_reader(setup):
+    workspace, learner, word, scene, _ = setup
+    _, negative = teach_pair(setup)
+    workspace.remember(learner, scene)
+    other = workspace.add_card(image_bytes(24), "Other scene")["id"]
+    workspace.teach(learner, scene, other)
+    scan = lidar_scan()
+    workspace.pair_lidar(learner, other, scan)
+    reading = workspace.read(learner, word)
+    workspace.ground(
+        learner, word, scene, [1], positive=True, reading_token=reading["reading_token"]
+    )
+    workspace.ground_revoke(learner, negative["lesson"]["lesson_id"])
+
+    expected = state_digest(workspace, learner)
+    expected_ground = grounding_digest(workspace, learner)
+    with workspace._transaction() as db:
+        source = workspace._load(db, learner)
+        assert source.cards == [None, None, scene, other, None, None, None]
+        assert source.mind.perception.history.read_view().eligible_indices == (2, 3)
+        # Only the word card was never admitted as visual experience. Grounding
+        # replay must still recover its retained read word vector without pixels.
+        db.execute(
+            "UPDATE blobs SET data=? WHERE id=(SELECT blob FROM cards WHERE id=?)",
+            (b"original word image unavailable", word),
+        )
+
+    reopened = TeachingWorkspace(workspace.root, workspace.codec)
+    replay = reopened.replay(learner, "Replay interleaved evidence")["id"]
+    assert state_digest(reopened, replay) == expected
+    assert grounding_digest(reopened, replay) == expected_ground
+    assert reopened.query_lidar(replay, scan)["episode"] == 3
+    assert not reopened.learner(replay)["grounding"]["compatible"]
+    assert reopened.learner(replay)["grounding_lessons"] == 2
 
 
 def test_missing_unknown_and_one_sided_words_are_explicit(setup):

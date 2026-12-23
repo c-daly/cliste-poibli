@@ -11,14 +11,18 @@ import shutil
 import pytest
 import torch
 
-from cliste.native import perceptual_snapshot as snapshot
-from cliste.core import snapshot as core
+from cliste.life import fixed_frame_snapshot as snapshot
+from cliste.core import Memory, snapshot as core
 from cliste.core import snapshot_io
 from cliste.core.givens import Givens
 from cliste.codecs.innate import file_sha256
 from cliste.core.intake import IntakeCursor
 from cliste.core.mind import Mind
+from cliste.core.tensors import content_digest
+from cliste.core.vector_storage import VectorMember
+from cliste.life.fixed_frame import create_perceptual_mind, fixed_frame
 from perception_reference import write_checkpoint
+from test_perceptual import historical_state, raw_record, rehash_history
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -48,21 +52,14 @@ def picture(seed=9):
 
 
 def assert_same(a, b):
-    if isinstance(a, torch.Tensor):
-        assert isinstance(b, torch.Tensor)
-        assert a.dtype == b.dtype and a.shape == b.shape
-        assert torch.equal(a, b)
-    elif isinstance(a, dict):
-        assert a.keys() == b.keys()
-        for key in a:
-            assert_same(a[key], b[key])
-    else:
-        assert a == b
+    assert content_digest(a) == content_digest(b)
 
 
 def rewrite_state(path, change):
     state = torch.load(path / snapshot.STATE, weights_only=True)
     change(state)
+    if "memory" in state:
+        rehash_history(state)
     torch.save(state, path / snapshot.STATE)
     manifest = json.loads((path / "manifest.json").read_text())
     manifest["sha256"][snapshot.STATE] = file_sha256(path / snapshot.STATE)
@@ -73,9 +70,10 @@ def test_birth_publishes_self_contained_empty_home(life, checkpoint):
     home, mind, name = life
     assert core.exists(home)
     assert core.home_kind(home) == "perceptual"
+    assert type(mind) is Mind
     assert snapshot.latest_name(home) == name
     assert file_sha256(home / snapshot.MODEL) == file_sha256(checkpoint)
-    assert (home / snapshot.SPEC).read_text() == mind.spec.to_json()
+    assert (home / snapshot.SPEC).read_text() == fixed_frame(mind).spec.to_json()
     assert set(p.name for p in (home / "snapshots" / name).iterdir()) == set(snapshot.REQUIRED)
     checkpoint.unlink()
     restored, loaded_name = snapshot.load_named(home)
@@ -90,38 +88,50 @@ def test_exact_round_trip_and_continued_acquisition(life):
     mind.observe(picture(10), ticks=0)
     mind.recall_episode(0)
     before = mind.state()
-    painted = mind.render_working()
+    prior_raw, prior_times = fixed_frame(mind).raws(), mind.contexts
+    painted = fixed_frame(mind).render_working()
     saved = snapshot.save(mind, home)
     restored, name = snapshot.load_named(home)
-    assert name == saved.name and restored.spec == mind.spec
+    assert name == saved.name and fixed_frame(restored).spec == fixed_frame(mind).spec
     assert restored.working_origin == "recalled"
     assert_same(before, restored.state())
-    assert torch.equal(painted, restored.render_working())
+    assert torch.equal(painted, fixed_frame(restored).render_working())
     mind.observe(picture(11), ticks=91)
     restored.observe(picture(11), ticks=91)
     assert_same(mind.state(), restored.state())
-    assert torch.equal(before["content"], restored.content.rows[:2])
-    assert torch.equal(before["contexts"], restored.contexts.rows[:2])
+    assert torch.equal(prior_raw, fixed_frame(restored).raws()[:2])
+    assert torch.equal(prior_times, restored.contexts[:2])
     assert restored.working_origin == "observed"
 
 
 def test_snapshot_retains_only_occupied_rows_and_declared_acquired_state(life):
     home, mind, _ = life
     mind.observe(picture())
-    mind.content.reserve(1024)
-    mind.contexts.reserve(1024)
+    mind.memory._storage.dense.reserve(1024)
+    mind.memory._times.reserve(1024)
     saved = snapshot.save(mind, home)
     state = torch.load(saved / snapshot.STATE, weights_only=True)
-    assert set(state) == {"content", "contexts", "current_context", "working"}
-    assert set(state["working"]) == {"content", "context", "origin", "episode"}
-    for tensor in (state["content"], state["contexts"]):
+    assert set(state) == {"schema", "kind", "spec", "memory", "working", "working_held"}
+    assert set(state["working"]) == {
+        "content",
+        "context",
+        "origin",
+        "episode",
+        "provenance",
+        "history",
+    }
+    history = state["memory"]["state"]
+    raw = raw_record(state)["value"]
+    assert len(history["typed"]) == len(history["occurrences"]) == 1
+    for tensor in (history["vectors"], history["times"]):
         assert len(tensor) == 1
         assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
-    assert state["content"].dtype == torch.complex128
-    assert state["contexts"].dtype == torch.complex64
+    assert raw.dtype == torch.complex128 and raw.ndim == 1
+    assert raw.untyped_storage().nbytes() == raw.numel() * raw.element_size()
+    assert history["times"].dtype == torch.complex64
     assert set(p.name for p in saved.iterdir()) == set(snapshot.REQUIRED)
     manifest = json.loads((saved / "manifest.json").read_text())
-    assert manifest["format"] == 5 and manifest["kind"] == "perceptual"
+    assert manifest["format"] == 10 and manifest["kind"] == "perceptual"
     assert manifest["episodes"] == 1
     assert manifest["sha256"] == {
         file: file_sha256(saved / file) for file in (snapshot.SPEC, snapshot.STATE, snapshot.INTAKE)
@@ -165,9 +175,12 @@ def test_changed_or_missing_model_never_falls_back(life, damage):
 
 def test_mind_cannot_replace_immutable_home_specification(life):
     home, mind, name = life
-    mind.spec = dataclasses.replace(mind.spec, seed=2)
+    component = fixed_frame(mind)
+    alternate = create_perceptual_mind(
+        component.vision, dataclasses.replace(component.spec, seed=2)
+    )
     with pytest.raises(snapshot.IncompatibleHome, match="specification differs"):
-        snapshot.save(mind, home)
+        snapshot.save(alternate, home)
     assert snapshot.latest_name(home) == name
 
 
@@ -184,7 +197,9 @@ def test_corrupt_latest_hash_warns_and_restores_earlier_snapshot(life):
 def test_snapshot_specification_must_agree_with_home_even_when_hash_is_valid(life):
     home, mind, first = life
     newest = snapshot.save(mind, home)
-    (newest / snapshot.SPEC).write_text(dataclasses.replace(mind.spec, seed=8).to_json())
+    (newest / snapshot.SPEC).write_text(
+        dataclasses.replace(fixed_frame(mind).spec, seed=8).to_json()
+    )
     manifest = json.loads((newest / "manifest.json").read_text())
     manifest["sha256"][snapshot.SPEC] = file_sha256(newest / snapshot.SPEC)
     (newest / "manifest.json").write_text(json.dumps(manifest))
@@ -216,6 +231,8 @@ def test_invalid_home_specification_is_incompatible(life, damage):
         "raw-dtype",
         "raw-shape",
         "raw-nan",
+        "raw-producer",
+        "raw-representation",
         "context-dtype",
         "current-dtype",
         "working-index",
@@ -223,6 +240,8 @@ def test_invalid_home_specification_is_incompatible(life, damage):
         "working-context",
         "origin-zero",
         "origin-missing",
+        "working-held",
+        "projection",
         "extra-state",
         "state-list",
     ],
@@ -233,16 +252,22 @@ def test_malformed_serialized_state_is_rejected_before_coercion(life, damage):
     saved = snapshot.save(mind, home, keep=1)
 
     def change(state):
+        history = state["memory"]["state"]
+        raw = raw_record(state)
         if damage == "raw-dtype":
-            state["content"] = state["content"].to(torch.complex64)
+            raw["value"] = raw["value"].to(torch.complex64)
         elif damage == "raw-shape":
-            state["content"] = state["content"][:, :-1]
+            raw["value"] = raw["value"][:-1]
         elif damage == "raw-nan":
-            state["content"][0, 0] = complex(float("nan"), 0)
+            raw["value"][0] = complex(float("nan"), 0)
+        elif damage == "raw-producer":
+            raw["producer"] = ("b" * 64,)
+        elif damage == "raw-representation":
+            raw["representation"] = f"cliste.fixed-frame.patchsum-v1:{'b' * 64}"
         elif damage == "context-dtype":
-            state["contexts"] = state["contexts"].to(torch.complex128)
+            history["times"] = history["times"].to(torch.complex128)
         elif damage == "current-dtype":
-            state["current_context"] = state["current_context"].to(torch.complex64)
+            history["clock"] = history["clock"].to(torch.complex64)
         elif damage == "working-index":
             state["working"]["episode"] = 1
         elif damage == "working-raw":
@@ -253,10 +278,15 @@ def test_malformed_serialized_state_is_rejected_before_coercion(life, damage):
             state["working"]["origin"].zero_()
         elif damage == "origin-missing":
             del state["working"]["origin"]
+        elif damage == "working-held":
+            state["working_held"] = 1
+        elif damage == "projection":
+            root = history["occurrences"][0]
+            history["projections"][root] = root
         elif damage == "extra-state":
             state["original_pixels"] = picture()
         elif damage == "state-list":
-            state["content"] = state["content"].tolist()
+            raw["value"] = raw["value"].real.tolist()
 
     rewrite_state(saved, change)
     with pytest.warns(UserWarning, match="unreadable"):
@@ -497,22 +527,32 @@ def test_omitted_cursor_cannot_silently_discard_saved_progress(life):
     snapshot.save(mind, home)  # cursor-free compatibility remains usable
 
 
-def test_format4_home_loads_without_cursor_and_upgrades_on_save(life):
+@pytest.mark.parametrize("format_number", [4, 5])
+def test_legacy_home_loads_actual_raw_rows_and_upgrades_on_save(life, format_number):
     home, mind, name = life
-    directory = home / "snapshots" / name
-    (directory / snapshot.INTAKE).unlink()
+    mind.observe(picture(), ticks=12)
+    mind.observe(picture(2), ticks=0)
+    mind.recall_episode(0)
+    cursor = None if format_number == 4 else cursor_for(mind)
+    directory = snapshot.save(mind, home, intake=cursor)
+    name = directory.name
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    manifest["format"] = 4
-    del manifest["sha256"][snapshot.INTAKE]
+    manifest["format"] = format_number
+    prior = historical_state(mind)
+    torch.save(prior, directory / snapshot.STATE)
+    manifest["sha256"][snapshot.STATE] = file_sha256(directory / snapshot.STATE)
+    if format_number == 4:
+        (directory / snapshot.INTAKE).unlink()
+        del manifest["sha256"][snapshot.INTAKE]
     manifest_path.write_text(json.dumps(manifest))
-    restored, cursor, loaded = snapshot.load_bundle(home)
-    assert cursor is None and loaded == name
-    assert_same(restored.state(), mind.state())
-    saved = snapshot.save(restored, home)
-    assert json.loads((saved / "manifest.json").read_text())["format"] == 5
-    assert snapshot.load_bundle(home)[1] is None
-    assert json.loads(manifest_path.read_text())["format"] == 4
+    restored, loaded_cursor, loaded = snapshot.load_bundle(home)
+    assert loaded_cursor == cursor and loaded == name
+    assert_same(historical_state(restored), prior)
+    saved = snapshot.save(restored, home, intake=cursor)
+    assert json.loads((saved / "manifest.json").read_text())["format"] == 10
+    assert snapshot.load_bundle(home)[1] == cursor
+    assert json.loads(manifest_path.read_text())["format"] == format_number
 
 
 @pytest.mark.parametrize("damage", ["missing", "hash", "unknown", "ahead", "duplicate"])
@@ -577,3 +617,141 @@ def test_cursor_ahead_of_mind_is_refused_before_any_snapshot_write(life):
     with pytest.raises(ValueError, match="episode count"):
         snapshot.save(mind, home, intake=cursor_for(mind, admitted=1, next_ordinal=1))
     assert snapshot.complete_snapshots(home) == [name]
+
+
+def test_snapshot_manifest_and_cursor_use_same_captured_memory_prefix(life, monkeypatch):
+    home, mind, _ = life
+    mind.observe(picture(1))
+    before = mind.state()
+    cursor = cursor_for(mind)
+    write = snapshot._fsync_torch
+
+    def append_during_write(path, state):
+        assert path.name == snapshot.STATE
+        mind.observe(picture(2))
+        write(path, state)
+
+    monkeypatch.setattr(snapshot, "_fsync_torch", append_during_write)
+    saved = snapshot.save(mind, home, intake=cursor)
+    manifest = json.loads((saved / "manifest.json").read_text())
+    assert manifest["episodes"] == 1 and mind.size == 2
+    restored, loaded_cursor, loaded = snapshot.load_bundle_named(home)
+    assert restored.size == 1 and loaded_cursor == cursor and loaded == saved.name
+    assert_same(restored.state(), before)
+
+
+def test_cursor_progress_requires_fixed_frames_in_the_actual_source_suffix(life):
+    home, mind, first = life
+    dim = mind.givens.dim
+    mind.observe(picture(1))
+    mind.admit_encoded(torch.ones(dim, dtype=torch.complex64))
+    start = mind.size
+    mind.admit_encoded(torch.full((dim,), 2 + 1j, dtype=torch.complex64))
+    mind.observe(picture(2))
+    assert fixed_frame(mind).eligible_indices() == (0, 3)
+
+    # Overall history has two rows after start, but only one actual fixed source frame.
+    ahead = cursor_for(mind, start_episode=start, admitted=2, next_ordinal=2)
+    with pytest.raises(ValueError, match="intake progress|fixed-frame"):
+        snapshot.save(mind, home, intake=ahead)
+    assert snapshot.complete_snapshots(home) == [first]
+
+    good = cursor_for(mind, start_episode=start, admitted=1, next_ordinal=1)
+    older = snapshot.save(mind, home, intake=good)
+    expected = mind.state()
+    mind.admit_encoded(torch.full((dim,), 3 + 2j, dtype=torch.complex64))
+    newest = snapshot.save(mind, home, intake=good)
+    (newest / snapshot.INTAKE).write_text(ahead.to_json())
+    manifest_path = newest / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sha256"][snapshot.INTAKE] = file_sha256(newest / snapshot.INTAKE)
+    manifest_path.write_text(json.dumps(manifest))
+    # Even a checksum-valid cursor cannot miscount ordinary encounters as completed source intake.
+    with pytest.warns(UserWarning, match="unreadable"):
+        restored, cursor, name = snapshot.load_bundle_named(home)
+    assert name == older.name and cursor == good
+    assert_same(restored.state(), expected)
+    restored.observe(picture(3))
+    snapshot.save(restored, home, intake=ahead)
+    assert snapshot.load_bundle(home)[1] == ahead
+
+
+def test_operational_fixed_frame_life_shares_memory_with_generic_encounters(tmp_path):
+    """Actual 2048-coordinate frozen codec, with repeated and unrelated inputs."""
+    checkpoint = tmp_path / "candidate2048.pt"
+    write_checkpoint(checkpoint, dim=2048)
+    home = tmp_path / "home"
+    mind, _ = snapshot.birth(home, checkpoint)
+    component = fixed_frame(mind)
+    assert type(mind) is Mind and mind.memory.dim == 2048
+
+    # Begin with an independently supplied ordinary state, with no fixed frame.
+    ordinary = torch.zeros(2048, dtype=torch.complex64)
+    ordinary[0] = 1
+    assert mind.admit_encoded(ordinary, ticks=1) == 0
+    mind.hold()
+    held = mind.working
+    images = torch.stack([torch.zeros(3, 64, 64), torch.ones(3, 64, 64), torch.zeros(3, 64, 64)])
+    raw = component.vision.encode_raw(images)
+    assert raw.dtype == torch.complex128 and raw.shape == (3, 2048)
+    assert torch.equal(raw[0], raw[2]) and not torch.equal(raw[0], raw[1])
+    assert mind.observe_batch(images, ticks=3) == [1, 2, 3]
+    assert mind.working_held and mind.working is held
+    assert component.eligible_indices() == (1, 2, 3)
+    assert torch.equal(component.raws(), raw)
+    with pytest.raises(ValueError):
+        component.raw_at(0)
+    with pytest.raises(ValueError):
+        component.render_working()
+
+    view = mind.memory.read_view()
+    cue = VectorMember(raw[0], component.representation, (component.spec.model_sha256,))
+    returned = view.lookup([cue])[0]
+    # Compare the complete compatible candidate set with direct cosine evidence.
+    # The untrained model may assign similar vectors to different images.
+    normalized = raw / raw.norm(dim=1, keepdim=True)
+    cosine = (normalized @ normalized[0].conj()).real
+    expected = [i + 1 for i, value in enumerate(cosine.tolist()) if value >= 1 - 1e-6]
+    assert [view.occurrence_index(identity) for identity in returned] == expected
+    assert {1, 3}.issubset(expected)
+    for row, vector in enumerate(raw, start=1):
+        (member,) = view.members(view.whole_at(row))
+        assert isinstance(member, VectorMember) and torch.equal(member.decoded(), vector)
+        assert torch.equal(view.projection_at(row), vector)
+
+    mind.release()
+    first, seen = view.whole_at(0), view.whole_at(1)
+    row = mind.admit_encoded([first, seen], ticks=2, projection=first)
+    assert row == 4 and component.eligible_indices() == (1, 2, 3)
+    related = mind.memory.lookup([seen])[0]
+    assert [mind.memory.occurrence_index(item) for item in related] == [1, 4]
+    assert torch.equal(mind.memory.parts(mind.memory.whole_at(4)), torch.stack([first, seen]))
+    mind.recall_episode(3)
+    mind.hold()
+    assert torch.equal(component.render_working(), component.vision.paint_raw(raw[2:])[0])
+    before = mind.state()
+
+    # Independent Memory is sufficient for exact representation and membership readback.
+    memory_path = tmp_path / "memory.pt"
+    mind.memory.save(memory_path)
+    standalone = Memory.load(memory_path)
+    assert_same(standalone.state(), before["memory"])
+    for row, vector in enumerate(raw, start=1):
+        (member,) = standalone.members(standalone.whole_at(row))
+        assert isinstance(member, VectorMember) and torch.equal(member.decoded(), vector)
+
+    snapshot.save(mind, home)
+    checkpoint.unlink()
+    restored = snapshot.load(home)
+    assert restored.working_held and restored.working.episode == 3
+    assert_same(before, restored.state())
+    assert torch.equal(fixed_frame(restored).raws(), raw)
+    assert torch.equal(fixed_frame(restored).render_working(), component.render_working())
+
+    for life in (mind, restored):
+        selected = life.replay(1, direction=-1, horizon_ticks=20)
+        assert selected["steps_completed"] == 1 and selected["final_episode"] == 2
+        assert torch.equal(life.working.content, raw[1])
+        life.release()
+        assert life.observe(picture(12), ticks=2) == 5
+    assert_same(mind.state(), restored.state())

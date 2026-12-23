@@ -13,7 +13,8 @@ import torch
 from PIL import Image
 
 from cliste import cli
-from cliste.native import perceptual_snapshot
+from cliste.life import fixed_frame_snapshot as perceptual_snapshot
+from cliste.life.fixed_frame import fixed_frame
 from cliste.life.perceptual import image_tensor
 from perception_reference import write_checkpoint
 
@@ -82,15 +83,16 @@ def test_separate_commands_continue_without_sources_or_observer(tmp_path, checkp
 
     process("birth", "--perceptual", checkpoint)
     process("see", source, "--ticks", 73)
-    before = perceptual_snapshot.load(home).state()
+    previous = perceptual_snapshot.load(home)
+    before = previous.state()
+    raws_before = fixed_frame(previous).raws()
     source.unlink()
     checkpoint.unlink()
     shutil.rmtree(home / "observer")
     process("recall", "--episode", 0)
     restored = perceptual_snapshot.load(home)
     assert restored.size == 1 and restored.working_origin == "recalled"
-    for key in ("content", "contexts", "current_context"):
-        assert torch.equal(before[key], restored.state()[key])
+    assert restored.state()["memory"]["digest"] == before["memory"]["digest"]
     hashes = files(home)
     process("render", "--out", tmp_path / "render.png")
     assert files(home) == hashes
@@ -99,7 +101,7 @@ def test_separate_commands_continue_without_sources_or_observer(tmp_path, checkp
     process("see", source)
     continued = perceptual_snapshot.load(home)
     assert continued.size == 2 and continued.working_origin == "observed"
-    assert torch.equal(continued.content.rows[:1].cpu(), before["content"])
+    assert torch.equal(fixed_frame(continued).raws()[:1], raws_before)
     assert len(perceptual_snapshot.complete_snapshots(home)) == 3
 
 

@@ -51,15 +51,19 @@ def test_a_photo_without_letters_is_vision_only():
     assert torch.allclose(m.episodes.bank[0], m.encoder.encode(pix, torch.arange(256)).sum(0))
 
 
-def test_a_moment_is_written_with_the_context_before_its_blend(planted):
-    m = Mind.born(Givens(seed=2))
+@pytest.mark.parametrize("blend_scale", [0.0, 1.0])
+def test_a_moment_is_written_with_the_context_before_any_historical_blend(planted, blend_scale):
+    m = Mind.born(Givens(seed=2, blend_scale=blend_scale))
     m.tick(5)
     before = m.context.vector.clone()
     m.perceive_frame(planted[0][0])
     clock = m.context.clock
     assert torch.allclose(m.episodes.times[0], before)
     assert torch.allclose(before[clock], m.context.ahead(5)[clock], atol=1e-5)
-    assert not torch.allclose(m.context.vector[~clock], before[~clock])  # blended after
+    if blend_scale:
+        assert not torch.allclose(m.context.vector[~clock], before[~clock])
+    else:
+        assert torch.equal(m.context.vector, before)
 
 
 def test_a_reading_moment_is_one_unit_at_a_vision_parts_norm():
