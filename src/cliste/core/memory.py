@@ -123,6 +123,7 @@ class Memory(MemoryReader):
         self._view_cache: MemoryView | None = None
         self._clock = context
         self._config = context.givens
+        self._min_pair = getattr(self._config, "min_pair", Givens.min_pair)
         dim, seed = self._config.dim, self._config.seed
         self._rng = torch.Generator().manual_seed(seed * 1_000_003 + 173)
         self._storage = StateStorage(dim)
@@ -145,6 +146,13 @@ class Memory(MemoryReader):
         with self._lock:
             return len(self._times)
 
+    def _set_min_pair(self, min_pair: int) -> None:
+        """Apply the live sleep dial to future views, preserving captured reads."""
+        with self._lock:
+            if self._min_pair != min_pair:
+                self._min_pair = min_pair
+                self._view_cache = None
+
     def read_view(self) -> MemoryView:
         """Capture a coherent published history without copying retained vectors.
 
@@ -162,6 +170,7 @@ class Memory(MemoryReader):
                     self._occurrences,
                     self._groups,
                     self._projections,
+                    self._min_pair,
                 )
             return self._view_cache
 
@@ -1121,6 +1130,7 @@ class Memory(MemoryReader):
                     occurrences,
                     groups,
                     projections,
+                    self._min_pair,
                 )
             )
         self._finish_device_write()

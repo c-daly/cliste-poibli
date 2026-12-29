@@ -6,7 +6,9 @@
    read-back sequences, and so on until the natural stop. The counts are then discarded, and
    every description is stored again in terms of the new units (reconsolidation). Traces
    are not touched.
-2. Appearances that have drifted together are merged.
+2. The same joins over ordered members and the sequence of encounters. The grouping
+   belongs to this history prefix. Sleep neither rewrites nor duplicates encounters.
+3. Appearances that have drifted together are merged.
 
 Iteration 3 (spec §7): sleep first replays (replay.py): the recent stretch, and stretches called
 up by Cliste's own signals or started at random. The units of replayed reading join the stored
@@ -20,14 +22,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
-import numpy as np
 import torch
 
+from cliste.core.joins import learn_joins as learn_joins
 from cliste.core.mind import Mind
 from cliste.core.replay import ReplayReport, replay
-from cliste.core.text import Units
-
-SEP = -1
 
 
 @dataclass
@@ -40,61 +39,8 @@ class SleepReport:
     joins: list[tuple[str, str]] = field(default_factory=list)  # (left, right), as spelled
     replay: ReplayReport | None = None
     gains: dict[int, dict[str, float]] = field(default_factory=dict)  # unit -> seen/read weight
-
-
-def _apply(seq: np.ndarray, a: int, b: int, new: int) -> np.ndarray:
-    hits = np.flatnonzero((seq[:-1] == a) & (seq[1:] == b))
-    if a == b and len(hits) > 1:  # runs like x x x: take occurrences left to right, no overlap
-        keep, last = [], -2
-        for h in hits.tolist():
-            if h > last + 1:
-                keep.append(h)
-                last = h
-        hits = np.array(keep, dtype=np.int64)
-    if len(hits) == 0:
-        return seq
-    seq = seq.copy()
-    seq[hits] = new
-    return np.delete(seq, hits + 1)
-
-
-def learn_joins(
-    sequences: list[list[int]], units: Units, min_pair: int, never: int | None = None
-) -> tuple[list[list[int]], int]:
-    parts: list[np.ndarray] = []
-    for s in sequences:
-        parts.append(np.asarray(s, dtype=np.int64))
-        parts.append(np.array([SEP], dtype=np.int64))
-    seq = np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
-    added = 0
-    while len(seq) > 1:
-        a, b = seq[:-1], seq[1:]
-        ok = (a != SEP) & (b != SEP)
-        if never is not None:
-            ok &= (a != never) & (b != never)
-        if not ok.any():
-            break
-        v = units.size
-        uniq, cnt = np.unique(a[ok] * v + b[ok], return_counts=True)
-        unit = np.bincount(seq[seq != SEP], minlength=v).astype(np.float64)
-        pa, pb = uniq // v, uniq % v
-        lifts = cnt * float(ok.sum()) / (unit[pa] * unit[pb])
-        lifts[cnt < min_pair] = -np.inf
-        k = int(np.argmax(lifts))
-        if not lifts[k] > 1.0:
-            break
-        x, y = int(pa[k]), int(pb[k])
-        seq = _apply(seq, x, y, units.add_join(x, y))
-        added += 1
-    out: list[list[int]] = []
-    cur: list[int] = []
-    for u in seq.tolist():
-        if u == SEP:
-            out.append(cur)
-            cur = []
-        else:
-            cur.append(u)
-    return out, added
+    member_joins: int = 0  # current counts, including still-supported earlier joins
+    temporal_joins: int = 0
 
 
 def enrich(mind: Mind, report: ReplayReport) -> dict[int, dict[str, float]]:
@@ -152,9 +98,19 @@ def consolidate(mind: Mind, rep: ReplayReport | None = None) -> SleepReport:
         merges = mind.appearances.merge()
         mind.beliefs.fade_second(mind.givens.second_fade)
         gains = enrich(mind, rep) if rep is not None else {}
+        regions = mind.memory.read_view()._regions
         seconds = time.perf_counter() - start
         return SleepReport(
-            added, merges, seconds, mind.units.size, len(stored), joins, replay=rep, gains=gains
+            added,
+            merges,
+            seconds,
+            mind.units.size,
+            len(stored),
+            joins,
+            replay=rep,
+            gains=gains,
+            member_joins=regions.member_joins,
+            temporal_joins=regions.temporal_joins,
         )
 
 

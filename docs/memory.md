@@ -89,6 +89,49 @@ Each tensor inside the nested sequence is a single state vector. Structural grou
 
 `states` includes group identities alongside other retained states. The occurrence-aligned `wholes`, `times`, `whole_at` and experience recall expose only admitted encounters. An explicit call to `observe(..., ticks=0)` still records a distinct encounter at the current time.
 
+## Recurring groups in memory
+
+Call `memory.consolidated_members(whole)` to inspect the current grouping of
+an encounter. Each learned pair is a tuple. A pair can join another pair or
+a single member, repeatedly. `memory.consolidated_history()` applies the same
+rule across successive encounters. Its leaves are the actual whole identities
+in admission order. Each method also works on a captured `read_view()`.
+
+```python
+from cliste.core import Memory
+
+memory = Memory()
+first = memory.observe_many([[a, b], [c, d]] * 6)[0]
+(pair,) = memory.consolidated_members(first)
+later = memory.observe([pair, c])
+group = memory.parts(later)[0]
+assert torch.equal(memory.parts(group), torch.stack([a, b]))
+```
+
+Here `a`, `b`, `c` and `d` are distinct state vectors. In this example
+the two pairs tie and the first wins. Greedy selection can make a later
+pair fall below the cutoff.
+
+Ordinary sleep calculates both groupings. The first request on a fresh
+history view can also calculate them. The view caches the result until new
+evidence or a change to `min_pair` requires another view. An existing view
+retains its own result. Reopening a snapshot rebuilds the grouping from
+the retained evidence.
+
+Both orders use the sleep rule for learned units. A pair needs at least
+`min_pair` observations (default 5) and lift above one. After each join,
+the rule counts the new neighbours again. Support is measured separately
+within encounters and across encounters. Matching uses exact retained
+states and ordered structure. References to specific timed encounters keep
+their individual identities. `SleepReport.member_joins` and
+`SleepReport.temporal_joins` count currently supported joins.
+
+Reading groups preserves the original members and clock. Passing a group
+to `observe` admits it as ordinary nested membership in a new experience.
+Changing evidence can withdraw or restore a grouping. Frequent neighbours
+can coincide by chance, especially in short histories. Checking whether a
+group improves a prediction requires a separate measurement.
+
 ## Explicit vector representations
 
 An encounter can retain complete vectors of different widths, numerical precisions and coordinate spaces. `VectorMember` accepts a finite one-dimensional `complex64` or `complex128` tensor, or a `PackedVector` containing direct 4-bit or 8-bit quantized coordinates and their scalar `float32` scale. The `representation` string identifies a compatible coordinate space. The optional `producer` tuple identifies the source of the representation. Both identifiers are part of the retained state. Applications choose these identifiers for their encoders and numerical conventions.
@@ -151,6 +194,40 @@ assert torch.equal(memory.parts(goal)[0], target)
 ```
 
 The goal records the target, a cue for a future time, and optional contextual state vectors. This operation does not advance the current clock by five ticks. The caller supplies the target and decides how any resulting association should influence subsequent behavior.
+
+## Judge a proposed choice
+
+`cliste.core.credit` accepts ordered states such as a perceived situation, a
+desired state and a proposed action. Choosing to pursue an intermediate state
+is also a choice. Preserve the active goal at the time of each decision.
+
+```python
+from cliste.core.credit import Critic, grade
+
+critic = Critic(seed=647)
+decision = critic.judge([street, garden, rain])
+reply_for_actor = decision.reply
+# After acting, an independent teacher reports whether the goal was attained.
+attained = True
+critic.learn(decision, grade(decision.reply, attained))
+assert critic.judge([street, garden, rain]).reply == 1
+```
+
+Commit the reply before revealing the consequence. The actor experiences
++1 or −10. A teacher rewards correct advice with +1 and corrects an inaccurate
+reply with −1. This includes correct warnings. Leave the grade pending if
+the result is unknown. During a frozen check, call only `judge`. An action
+can succeed for a child while the decision to adopt that child receives
+negative feedback once its parent finishes.
+
+`appraise` recovers both the actor's value and the critic's recommendation
+from a chronological history of committed replies and their grades for the
+same evidence. Use ordinary recalled experiences for that history. The
+temporary preference counts in a standalone `Critic` are process-local.
+The actor chooses by its own accumulated value. An endorsement adds one and
+a warning resets the value to −10. `ranked` supplies a stable shuffled tie
+order for a repeated menu in the same order. Exact evidence has a repeatable
+seeded prior until accepted feedback favors a reply.
 
 ## Save and reopen
 

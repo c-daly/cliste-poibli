@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence, Set
+from functools import cached_property
 from itertools import groupby, islice
 import math
 from types import MappingProxyType
@@ -12,7 +13,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from cliste.core.membership import include_group_scores, project_members, projection_vector
+from cliste.core.givens import Givens
+from cliste.core.joins import Consolidation
+from cliste.core.membership import (
+    IndexedMember,
+    Member,
+    include_group_scores,
+    project_members,
+    projection_vector,
+)
 from cliste.core.tensors import byte_equal, content_digest
 from cliste.core.vector_storage import (
     State,
@@ -156,6 +165,20 @@ class MemoryReader:
         if type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= len(slots):
             raise ValueError("invalid member range")
         return view._storage.members(slots[start:stop])
+
+    def consolidated_members(self, whole: torch.Tensor) -> tuple[Member, ...]:
+        """Group recurring neighbours for reuse as ordinary nested members.
+
+        The original order and all identities remain available through members().
+        The grouping belongs to the same history prefix as the requested whole.
+        """
+        view, slots = self._member_view(whole)
+        return view._open_groups(view._regions.members.get(slots, slots))
+
+    def consolidated_history(self) -> tuple[Member, ...]:
+        """Open recurring stretches with their original timed wholes as leaves."""
+        view = self.read_view()
+        return view._open_groups(view._regions.history)
 
     def occurrence_member_metadata(
         self, row: int, *, start: int = 0, stop: int | None = None
@@ -377,12 +400,14 @@ class MemoryView(MemoryReader):
         occurrences: Sequence[int],
         groups: Set[int],
         projections: Mapping[int, int],
+        min_pair: int = Givens.min_pair,
     ) -> None:
         self._owner = owner
         self._storage = storage
         self._time_rows = times
         self._links = MappingProxyType(dict(links))
         self._occurrences = tuple(occurrences)
+        self._min_pair = min_pair
         self._groups = frozenset(groups)
         self._projections = MappingProxyType(dict(projections))
 
@@ -408,6 +433,21 @@ class MemoryView(MemoryReader):
 
     def read_view(self) -> MemoryView:
         return self
+
+    @cached_property
+    def _regions(self) -> Consolidation:
+        # Derived solely from this immutable prefix, including after a reload.
+        return Consolidation(self._links, self._occurrences, self._groups, self._min_pair)
+
+    def _open_groups(self, parts: tuple[IndexedMember, ...]) -> tuple[Member, ...]:
+        """Materialize only the requested membership, with independent owned leaves."""
+
+        def open_part(part: IndexedMember) -> Member:
+            if isinstance(part, int):
+                return self._storage.members([part])[0]
+            return tuple(open_part(child) for child in part)
+
+        return tuple(open_part(part) for part in parts)
 
     def _resolve_whole(self, rows: torch.Tensor) -> int | None:
         if len(rows) != 1:

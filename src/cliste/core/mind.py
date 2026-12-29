@@ -505,6 +505,7 @@ class Mind:
         for measuring a stored mind under another rule. A measurement never saves the altered mind.
         """
         self.givens = dataclasses.replace(self.givens, **changes)
+        self.memory._set_min_pair(self.givens.min_pair)
         self.beliefs.baseline = self.givens.belief_baseline
         self.beliefs.distinctiveness_by = self.givens.distinctiveness_by
 
